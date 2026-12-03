@@ -121,9 +121,6 @@ export default function Login({ isModal }) {
     setLoading(true);
     setError("");
 
-    // As requested: Add a console.log right before the API call
-    console.log("Sending OTP Verification:", { email, code: otp });
-
     try {
       const res = await fetch("/api/auth/verify-otp", {
         method: "POST",

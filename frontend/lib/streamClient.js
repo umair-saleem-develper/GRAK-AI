@@ -1,3 +1,5 @@
+import { fetchWithAuth } from "./apiClient.js";
+
 export class StreamClient {
   constructor(endpoint, onChunk, onMeta, onError, onDone, onProvider) {
     this.endpoint = endpoint;
@@ -60,33 +62,29 @@ export class StreamClient {
   async connect(body) {
     while (!this.abortController.signal.aborted) {
       try {
-        const token = localStorage.getItem("access_token");
-        const headers = {
-          "Content-Type": "application/json",
-          Accept: "text/event-stream",
-        };
-        if (token) {
-          headers["Authorization"] = `Bearer ${token}`;
-        }
-
-        const response = await fetch(this.endpoint, {
+        // Use fetchWithAuth so expired access tokens trigger automatic silent refresh
+        // and transparently retry /api/chat/stream once before failing.
+        const response = await fetchWithAuth(this.endpoint, {
           method: "POST",
-          headers: headers,
+          headers: {
+            "Content-Type": "application/json",
+            Accept: "text/event-stream",
+          },
           body: JSON.stringify(body),
           signal: this.abortController.signal,
         });
 
         if (!response.ok) {
-          // If we hit an error like 500, throw it to trigger backoff, unless it's a permanent error like 400.
           if (response.status >= 500 || response.status === 429) {
             throw new Error(`Transient HTTP error! status: ${response.status}`);
-          } else {
-            // For 400, 401, 403, etc., do not retry automatically.
-            throw new Error(`Permanent HTTP error! status: ${response.status}`);
           }
+          const err = new Error(`Permanent HTTP error! status: ${response.status}`);
+          if (response.status === 401 || response.status === 403) {
+            err.isAuthError = true;
+          }
+          throw err;
         }
 
-        // Connection successful, clear retry state and hide toast
         this.retryCount = 0;
         this.hideToast();
 
@@ -94,18 +92,14 @@ export class StreamClient {
         const decoder = new TextDecoder("utf-8");
         let buffer = "";
 
-        // eslint-disable-next-line no-constant-condition
         while (true) {
           const { value, done } = await reader.read();
-          if (done) {
-            break;
-          }
+          if (done) break;
 
           buffer += decoder.decode(value, { stream: true });
 
-          // Process line by line
           const lines = buffer.split("\n");
-          buffer = lines.pop() || ""; // Keep the incomplete line in the buffer
+          buffer = lines.pop() || "";
 
           for (const line of lines) {
             if (line.trim() === "") continue;
@@ -114,7 +108,7 @@ export class StreamClient {
               const dataStr = line.substring(6).trim();
               if (dataStr === "[DONE]") {
                 if (this.onDone) this.onDone();
-                return; // End the connection loop completely
+                return;
               }
 
               try {
@@ -129,16 +123,15 @@ export class StreamClient {
                   if (this.onError) this.onError(new Error(parsed.content));
                 } else if (parsed.type === "done") {
                   if (this.onDone) this.onDone();
-                  return; // End the connection loop completely
+                  return;
                 }
-              } catch (err) {
-                // Ignore parsing errors of incomplete chunks silently
+              } catch {
+                // Ignore incomplete JSON frames
               }
             }
           }
         }
 
-        // If stream ended normally without [DONE], finish.
         if (this.onDone) this.onDone();
         return;
       } catch (error) {
@@ -147,23 +140,27 @@ export class StreamClient {
           return;
         }
 
-        if (error.message.includes("Permanent")) {
+        if (error.message === "invalid_token" || error.isAuthError) {
           this.hideToast();
           if (this.onError) this.onError(error);
           return;
         }
 
-        // Transient error (Network down, 500 Server Error) - apply exponential backoff
+        if (error.message && error.message.includes("Permanent")) {
+          this.hideToast();
+          if (this.onError) this.onError(error);
+          return;
+        }
+
+        // Transient error (Network down, 500/429) — apply exponential backoff
         this.retryCount++;
         this.showToast();
 
-        // Calculate backoff time: 2^retryCount * 1000ms (max 15 seconds)
         const backoffMs = Math.min(
           Math.pow(2, this.retryCount - 1) * 1000,
           15000,
         );
 
-        // Wait before retrying (abortable)
         await new Promise((resolve) => {
           const timeoutId = setTimeout(resolve, backoffMs);
           this.abortController.signal.addEventListener("abort", () => {
@@ -171,8 +168,6 @@ export class StreamClient {
             resolve();
           });
         });
-
-        // Loop continues to retry
       }
     }
   }

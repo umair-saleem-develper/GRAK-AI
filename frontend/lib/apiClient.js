@@ -1,35 +1,142 @@
 export const API_URL = process.env.NEXT_PUBLIC_API_URL || "";
 
-let isRefreshing = false;
-let failedQueue = [];
+const AUTH_CHANNEL_NAME = "grak_auth_channel";
+let activeRefreshPromise = null;
 
-const processQueue = (error, token = null) => {
-  failedQueue.forEach((prom) => {
-    if (error) {
-      prom.reject(error);
-    } else {
-      prom.resolve(token);
-    }
-  });
-  failedQueue = [];
-};
+function _isRefreshOrLogoutUrl(url) {
+  return (
+    typeof url === "string" &&
+    (url.includes("/auth/refresh") || url.includes("/auth/logout"))
+  );
+}
 
-function parseJwt(token) {
+export function notifyAuthChannel(type) {
+  if (typeof window === "undefined") return;
   try {
-    const base64Url = token.split(".")[1];
+    if (typeof BroadcastChannel !== "undefined") {
+      const ch = new BroadcastChannel(AUTH_CHANNEL_NAME);
+      ch.postMessage({ type, ts: Date.now() });
+      ch.close();
+    }
+  } catch {
+    // BroadcastChannel unsupported or closed
+  }
+}
+
+export function parseJwt(token) {
+  try {
+    if (!token || typeof token !== "string") return null;
+    const parts = token.split(".");
+    if (parts.length < 2) return null;
+    const base64Url = parts[1];
     const base64 = base64Url.replace(/-/g, "+").replace(/_/g, "/");
+    const padded = base64 + "=".repeat((4 - (base64.length % 4)) % 4);
     const jsonPayload = decodeURIComponent(
-      atob(base64)
+      atob(padded)
         .split("")
-        .map(function (c) {
-          return "%" + ("00" + c.charCodeAt(0).toString(16)).slice(-2);
-        })
+        .map((c) => "%" + ("00" + c.charCodeAt(0).toString(16)).slice(-2))
         .join(""),
     );
     return JSON.parse(jsonPayload);
-  } catch (e) {
+  } catch {
     return null;
   }
+}
+
+export function isTokenFresh(token, bufferMs = 60000) {
+  const decoded = parseJwt(token);
+  if (!decoded || typeof decoded.exp !== "number") return false;
+  return decoded.exp * 1000 - Date.now() >= bufferMs;
+}
+
+async function _withCrossTabLock(fn) {
+  if (
+    typeof navigator !== "undefined" &&
+    navigator.locks &&
+    typeof navigator.locks.request === "function"
+  ) {
+    return navigator.locks.request("grak_auth_refresh", fn);
+  }
+  return fn();
+}
+
+function _clearStoredSession(dispatchLogoutEvent = true) {
+  if (typeof window === "undefined") return;
+  localStorage.removeItem("access_token");
+  localStorage.removeItem("has_logged_in");
+  if (dispatchLogoutEvent) {
+    window.dispatchEvent(new Event("auth-logout"));
+    notifyAuthChannel("logout");
+  }
+}
+
+/**
+ * Refresh the short-lived access token using the HttpOnly refresh_token cookie.
+ * Uses single-flight deduplication in-tab and Web Locks across browser tabs.
+ */
+export async function refreshAccessToken({ force = false, silent = false } = {}) {
+  if (activeRefreshPromise) {
+    return activeRefreshPromise;
+  }
+
+  activeRefreshPromise = _withCrossTabLock(async () => {
+    // Re-check localStorage inside the lock: another tab may have just refreshed
+    if (!force && typeof window !== "undefined") {
+      const latestToken = localStorage.getItem("access_token");
+      if (latestToken && isTokenFresh(latestToken, 60000)) {
+        return latestToken;
+      }
+    }
+
+    const refreshResponse = await fetch("/api/auth/refresh", {
+      method: "POST",
+      credentials: "include",
+      headers: { "Content-Type": "application/json" },
+    });
+
+    if (refreshResponse.ok) {
+      let data = null;
+      try {
+        data = await refreshResponse.json();
+      } catch {
+        data = null;
+      }
+      const newToken = data?.data?.access_token;
+      if (!newToken) {
+        if (!silent) _clearStoredSession(true);
+        const err = new Error("invalid_token");
+        err.isAuthError = true;
+        throw err;
+      }
+
+      if (typeof window !== "undefined") {
+        localStorage.setItem("access_token", newToken);
+        localStorage.setItem("has_logged_in", "true");
+        notifyAuthChannel("token-refreshed");
+      }
+      return newToken;
+    }
+
+    if (refreshResponse.status === 401 || refreshResponse.status === 403) {
+      if (!silent) {
+        _clearStoredSession(true);
+      } else if (typeof window !== "undefined") {
+        localStorage.removeItem("access_token");
+        localStorage.removeItem("has_logged_in");
+      }
+      const err = new Error("invalid_token");
+      err.isAuthError = true;
+      throw err;
+    }
+
+    const err = new Error(`server_error_${refreshResponse.status}`);
+    err.status = refreshResponse.status;
+    throw err;
+  }).finally(() => {
+    activeRefreshPromise = null;
+  });
+
+  return activeRefreshPromise;
 }
 
 export async function fetchWithAuth(url, options = {}) {
@@ -40,183 +147,47 @@ export async function fetchWithAuth(url, options = {}) {
     hasLoggedIn = localStorage.getItem("has_logged_in") === "true";
   }
 
-  let needsRefresh = false;
+  const isAuthBypass = _isRefreshOrLogoutUrl(url);
 
-  // Do not proactively refresh if calling auth endpoints
-  if (!url.includes("/api/auth/refresh") && !url.includes("/api/auth/logout")) {
-    if (!token && hasLoggedIn) {
-      console.log(
-        "[DEBUG] API: Missing token but has_logged_in is true. Proactive refresh required.",
-      );
-      needsRefresh = true;
-    } else if (token) {
-      const decoded = parseJwt(token);
-      if (decoded && decoded.exp) {
-        const timeToExpiry = decoded.exp * 1000 - Date.now();
-        if (timeToExpiry < 60000) {
-          // Less than 1 minute remaining
-          console.log(
-            `[DEBUG] API: Token expires in ${Math.round(timeToExpiry / 1000)}s. Proactive refresh required.`,
-          );
-          needsRefresh = true;
-        }
-      } else if (!decoded) {
-        console.log(
-          "[DEBUG] API: Invalid token format. Proactive refresh required.",
-        );
-        needsRefresh = true;
-      }
+  // 1. Proactive Silent Refresh if missing (when previously logged in), malformed, or expiring soon
+  if (!isAuthBypass) {
+    const needsRefresh =
+      (!token && hasLoggedIn) || (token && !isTokenFresh(token, 60000));
+
+    if (needsRefresh) {
+      token = await refreshAccessToken({ force: !token || !isTokenFresh(token, 60000) });
     }
   }
 
-  // Handle Proactive Refresh BEFORE the actual fetch
-  if (needsRefresh) {
-    if (isRefreshing) {
-      console.log(
-        "[DEBUG] API: Already proactively refreshing. Queuing request for URL:",
-        url,
-      );
-      token = await new Promise(function (resolve, reject) {
-        failedQueue.push({ resolve, reject });
-      });
-    } else {
-      isRefreshing = true;
-      try {
-        console.log(
-          "[DEBUG] API: Attempting proactive refresh /api/auth/refresh",
-        );
-        const refreshResponse = await fetch("/api/auth/refresh", {
-          method: "POST",
-          credentials: "include",
-          headers: { "Content-Type": "application/json" },
-        });
-
-        console.log(
-          `[DEBUG] API: Proactive refresh returned ${refreshResponse.status}`,
-        );
-
-        if (refreshResponse.ok) {
-          const data = await refreshResponse.json();
-          token = data.data.access_token;
-
-          if (typeof window !== "undefined") {
-            localStorage.setItem("access_token", token);
-          }
-          processQueue(null, token);
-        } else if (
-          refreshResponse.status === 401 ||
-          refreshResponse.status === 403
-        ) {
-          throw new Error("invalid_token");
-        } else {
-          throw new Error(`server_error_${refreshResponse.status}`);
-        }
-      } catch (err) {
-        processQueue(err, null);
-        if (err.message === "invalid_token") {
-          if (typeof window !== "undefined") {
-            localStorage.removeItem("access_token");
-            window.dispatchEvent(new Event("auth-logout"));
-          }
-        }
-        throw err; // Throw immediately so we don't attempt the fetch and get a 401
-      } finally {
-        isRefreshing = false;
-      }
+  const buildHeaders = (authToken) => {
+    const h = new Headers(options.headers || {});
+    if (authToken) {
+      h.set("Authorization", `Bearer ${authToken}`);
     }
-  }
+    return h;
+  };
 
-  const headers = new Headers(options.headers || {});
-  if (token) {
-    headers.set("Authorization", `Bearer ${token}`);
-  }
-
-  options.credentials = "include"; // Essential for sending/receiving HttpOnly cookies
-
-  // Use relative URL to leverage Next.js rewrite proxy (avoids SameSite=Strict cookie drops)
   let response = await fetch(url, {
     ...options,
-    headers,
+    credentials: "include",
+    headers: buildHeaders(token),
   });
 
-  // Fallback Lazy Refresh (just in case backend rejects token anyway)
-  if (
-    response.status === 401 &&
-    !url.includes("/api/auth/refresh") &&
-    !url.includes("/api/auth/logout")
-  ) {
-    console.log("[DEBUG] API: Request unexpectedly returned 401. URL:", url);
-    if (isRefreshing) {
-      console.log(
-        "[DEBUG] API: Already refreshing (lazy). Queuing request for URL:",
-        url,
-      );
-      return new Promise(function (resolve, reject) {
-        failedQueue.push({ resolve, reject });
-      }).then((newToken) => {
-        headers.set("Authorization", `Bearer ${newToken}`);
-        console.log(
-          "[DEBUG] API: Retrying queued request after lazy refresh. URL:",
-          url,
-        );
-        return fetch(url, { ...options, headers });
-      });
-    }
-
-    const originalRequest = options;
-    isRefreshing = true;
-
-    try {
-      console.log("[DEBUG] API: attempting lazy refresh /api/auth/refresh");
-      const refreshResponse = await fetch("/api/auth/refresh", {
-        method: "POST",
-        credentials: "include",
-        headers: { "Content-Type": "application/json" },
-      });
-
-      console.log(
-        `[DEBUG] API: lazy refresh returned ${refreshResponse.status}`,
-      );
-
-      if (refreshResponse.ok) {
-        const data = await refreshResponse.json();
-        const newAccessToken = data.data.access_token;
-
-        if (typeof window !== "undefined") {
-          localStorage.setItem("access_token", newAccessToken);
-        }
-
-        processQueue(null, newAccessToken);
-
-        headers.set("Authorization", `Bearer ${newAccessToken}`);
-        console.log(`[DEBUG] API: retrying original request (lazy). URL:`, url);
-        response = await fetch(url, {
-          ...originalRequest,
-          headers,
-        });
-      } else if (
-        refreshResponse.status === 401 ||
-        refreshResponse.status === 403
-      ) {
-        throw new Error("invalid_token");
-      } else {
-        throw new Error(`server_error_${refreshResponse.status}`);
-      }
-    } catch (err) {
-      processQueue(err, null);
-      if (err.message === "invalid_token") {
-        if (typeof window !== "undefined") {
-          localStorage.removeItem("access_token");
-          window.dispatchEvent(new Event("auth-logout"));
-        }
-      }
-      throw err;
-    } finally {
-      isRefreshing = false;
-    }
+  // 2. Lazy 401 Silent Refresh + Single Transparent Retry
+  if (response.status === 401 && !isAuthBypass) {
+    const newAccessToken = await refreshAccessToken({ force: true });
+    response = await fetch(url, {
+      ...options,
+      credentials: "include",
+      headers: buildHeaders(newAccessToken),
+    });
   }
 
   return response;
+}
+
+export function resetAuthClientState() {
+  activeRefreshPromise = null;
 }
 
 if (typeof window !== "undefined") {

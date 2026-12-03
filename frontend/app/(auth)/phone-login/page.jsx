@@ -1,13 +1,14 @@
 "use client";
 import { useState, useEffect } from "react";
 import { useRouter } from "next/navigation";
-import { API_URL } from "@/lib/apiClient";
+import { useAuth } from "@/context/AuthContext";
 import { auth } from "@/lib/firebase";
 import { RecaptchaVerifier, signInWithPhoneNumber } from "firebase/auth";
 import { motion } from "framer-motion";
 
 export default function PhoneLogin() {
   const router = useRouter();
+  const { login } = useAuth();
   const [countryCode, setCountryCode] = useState("92");
   const [localPhoneNumber, setLocalPhoneNumber] = useState("");
   const [otp, setOtp] = useState("");
@@ -83,21 +84,23 @@ export default function PhoneLogin() {
       const result = await window.confirmationResult.confirm(otp);
       const firebaseToken = await result.user.getIdToken();
 
-      const response = await fetch(`${API_URL}/auth/phone`, {
+      const response = await fetch("/api/auth/firebase", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ id_token: firebaseToken }),
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${firebaseToken}`,
+        },
+        credentials: "include",
       });
 
       const data = await response.json();
 
       if (!response.ok) {
-        throw new Error(data.message || "Phone login failed");
+        throw new Error(data.detail || "Phone login failed");
       }
 
       if (data.data?.access_token) {
-        localStorage.setItem("access_token", data.data.access_token);
-        localStorage.setItem("refresh_token", data.data.refresh_token);
+        await login(data.data.access_token);
         router.push("/");
       } else {
         throw new Error("Invalid response from server");

@@ -17,11 +17,21 @@ export async function POST(req) {
       );
     }
 
-    // Call Python backend to validate OTP and issue session tokens
+    const reqUrl = new URL(req.url);
+    const forwardedProto =
+      req.headers.get("x-forwarded-proto") ||
+      reqUrl.protocol.replace(":", "") ||
+      "http";
+    const forwardedFor = req.headers.get("x-forwarded-for") || "";
+    const userAgent = req.headers.get("user-agent") || "";
+
     const verifyResponse = await fetch(`${API_URL}/api/auth/verify-otp`, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
+        "X-Forwarded-Proto": forwardedProto,
+        ...(forwardedFor ? { "X-Forwarded-For": forwardedFor } : {}),
+        ...(userAgent ? { "User-Agent": userAgent } : {}),
       },
       body: JSON.stringify({
         email: email.trim(),
@@ -49,9 +59,19 @@ export async function POST(req) {
       { status: 200 },
     );
 
-    const setCookieHeader = verifyResponse.headers.get("set-cookie");
-    if (setCookieHeader) {
-      response.headers.set("Set-Cookie", setCookieHeader);
+    const setCookies =
+      typeof verifyResponse.headers.getSetCookie === "function"
+        ? verifyResponse.headers.getSetCookie()
+        : [];
+    if (setCookies.length > 0) {
+      for (const cookieStr of setCookies) {
+        response.headers.append("Set-Cookie", cookieStr);
+      }
+    } else {
+      const singleCookie = verifyResponse.headers.get("set-cookie");
+      if (singleCookie) {
+        response.headers.set("Set-Cookie", singleCookie);
+      }
     }
 
     return response;

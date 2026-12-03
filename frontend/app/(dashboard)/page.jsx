@@ -417,9 +417,13 @@ export default function Home() {
           },
         ]);
         setIsGenerating(false);
-        if (error.message && error.message.includes("401")) {
-          // Token expired or invalid, trigger a reload to let AuthGuard handle redirect to login
-          window.location.reload();
+        if (
+          error.message === "invalid_token" ||
+          error.isAuthError ||
+          (error.message && error.message.includes("401"))
+        ) {
+          // Silent refresh already attempted in StreamClient/fetchWithAuth; session truly expired
+          logout(false);
           return;
         }
         // Refresh to show failure message saved in DB

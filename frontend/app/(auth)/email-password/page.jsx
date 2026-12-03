@@ -51,10 +51,13 @@ function EmailPasswordForm({ isModal }) {
 
       const idToken = await userCredential.user.getIdToken();
 
-      const response = await fetch(`${API_URL}/api/auth/firebase`, {
+      const response = await fetch("/api/auth/firebase", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ token: idToken }),
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${idToken}`,
+        },
+        credentials: "include",
       });
 
       const data = await response.json();
