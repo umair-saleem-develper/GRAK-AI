@@ -1,42 +1,60 @@
 import os
+import logging
 import requests
 from dotenv import load_dotenv
 from services.ai.identity import GRAK_IDENTITY_PROMPT
+from services.security_utils import normalize_api_key, mask_secrets, sanitize_error_for_client
 
 load_dotenv()
+logger = logging.getLogger(__name__)
 
-GROQ_API_KEY = os.environ.get("GROQ_API_KEY")
 API_URL = "https://api.groq.com/openai/v1/chat/completions"
 
+
 def generate_text(messages: list) -> str:
-    """Generates text using Groq API (Llama 3.1) with conversation memory."""
-    if not GROQ_API_KEY:
-        return "Please provide a GROQ_API_KEY in the .env file."
-    
+    """Generates text using Groq API with strict timeout and safe error isolation."""
+    groq_key = normalize_api_key(os.environ.get("GROQ_API_KEY"))
+    if not groq_key:
+        return sanitize_error_for_client("missing", context="chat")
+
     headers = {
-        "Authorization": f"Bearer {GROQ_API_KEY}",
-        "Content-Type": "application/json"
+        "Authorization": f"Bearer {groq_key}",
+        "Content-Type": "application/json",
     }
-    
+
     api_messages = [
-        {"role": "system", "content": f"{GRAK_IDENTITY_PROMPT}\n\nAlways provide highly detailed, step-by-step, and comprehensive answers. You must use Markdown formatting like headings (##), bullet points, code blocks, and bold text to make your answers professional and easy to read. You are a highly smart AI. Users will use Roman Urdu/Hindi and make typos or use broken language. Never say you do not understand. Always guess the intent from the context and reply intelligently."}
-    ] + messages
+        {
+            "role": "system",
+            "content": (
+                f"{GRAK_IDENTITY_PROMPT}\n\nAlways provide highly detailed, step-by-step, "
+                "and comprehensive answers. You must use Markdown formatting like headings (##), "
+                "bullet points, code blocks, and bold text to make your answers professional and "
+                "easy to read. Users may use Roman Urdu/Hindi or casual phrasing; infer intent intelligently."
+            ),
+        }
+    ] + list(messages or [])
 
     payload = {
-        "model": "llama-3.1-8b-instant",
+        "model": os.getenv("GROQ_MODEL", "llama-3.1-8b-instant"),
         "messages": api_messages,
         "temperature": 0.7,
-        "max_tokens": 4000
+        "max_tokens": 4000,
     }
-    
+
     try:
-        response = requests.post(API_URL, headers=headers, json=payload)
+        response = requests.post(API_URL, headers=headers, json=payload, timeout=(10, 30))
         if response.status_code == 200:
             data = response.json()
-            return data["choices"][0]["message"]["content"].strip()
-        else:
-            print(f"Groq API Error: {response.status_code} - {response.text}")
-            return "Sorry, Grak AI encountered an API error. Please try again."
+            choices = data.get("choices") or []
+            if choices and choices[0].get("message", {}).get("content"):
+                return choices[0]["message"]["content"].strip()
+            logger.warning("[LegacyGroq] Empty choices returned from Groq.")
+            return sanitize_error_for_client("empty", context="chat")
+        logger.warning(f"[LegacyGroq] HTTP {response.status_code}")
+        return sanitize_error_for_client(f"HTTP {response.status_code}", context="chat")
+    except requests.exceptions.Timeout:
+        logger.warning("[LegacyGroq] Request timed out.")
+        return sanitize_error_for_client("timeout", context="chat")
     except Exception as e:
-        print(f"Groq Request Error: {e}")
-        return "Sorry, I encountered a network error while connecting to the AI engine."
+        logger.warning(f"[LegacyGroq] Request Error: {mask_secrets(e)}")
+        return sanitize_error_for_client(e, context="chat")

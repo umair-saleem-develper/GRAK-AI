@@ -1,26 +1,39 @@
-import os
+import re
+import asyncio
 import urllib.parse
 import httpx
 import logging
-from typing import Dict, Any, Optional
+from typing import Dict, Any
+
+from services.security_utils import (
+    clamp_image_dimensions,
+    mask_secrets,
+    sanitize_error_for_client,
+)
 
 logger = logging.getLogger(__name__)
 
+_SAFE_MODEL_SLUG_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+
+
 async def generate_ai_image(
-    prompt: str, 
-    width: int = 1024, 
-    height: int = 768, 
+    prompt: str,
+    width: int = 1024,
+    height: int = 768,
     model: str = "flux",
-    is_diagram: bool = False
+    is_diagram: bool = False,
 ) -> Dict[str, Any]:
     """
     Real AI Image Generation using Pollinations FLUX.1/SDXL engine.
-    Performs pre-flight verification to ensure the generated image is accessible.
-    Never returns a fake success.
+    Performs bounded retries, strict timeout enforcement, promo/rate-limit rejection,
+    and returns sanitized error messages.
     """
-    clean_prompt = prompt.strip()
+    clean_prompt = (prompt or "").strip()
     if not clean_prompt:
         return {"success": False, "error": "Empty prompt provided", "url": None}
+
+    width, height = clamp_image_dimensions(width, height)
+    safe_model = model.strip() if isinstance(model, str) and _SAFE_MODEL_SLUG_RE.match(model.strip()) else "flux"
 
     # Enhance prompt for clarity and detail
     words = clean_prompt.split()
@@ -29,7 +42,12 @@ async def generate_ai_image(
     while changed:
         changed = False
         lower = subject.lower()
-        for prefix in ["like a ", "like an ", "like ", "generate image of ", "generate photo of ", "generate a ", "generate an ", "generate ", "create image of ", "create photo of ", "create a ", "create an ", "create ", "draw an image of ", "draw a ", "draw an ", "draw ", "make an image of ", "make a ", "make ", "picture of ", "image of ", "photo of "]:
+        for prefix in (
+            "like a ", "like an ", "like ", "generate image of ", "generate photo of ",
+            "generate a ", "generate an ", "generate ", "create image of ", "create photo of ",
+            "create a ", "create an ", "create ", "draw an image of ", "draw a ", "draw an ",
+            "draw ", "make an image of ", "make a ", "make ", "picture of ", "image of ", "photo of ",
+        ):
             if lower.startswith(prefix):
                 subject = subject[len(prefix):].strip()
                 changed = True
@@ -48,18 +66,33 @@ async def generate_ai_image(
         enhanced_prompt = enhanced_prompt[:2200].rsplit(" ", 1)[0]
 
     encoded = urllib.parse.quote(enhanced_prompt)
-    image_url = f"https://image.pollinations.ai/prompt/{encoded}?width={width}&height={height}&model={model}&nologo=true&enhance=false"
+    encoded_model = urllib.parse.quote(safe_model, safe="")
+    image_url = (
+        f"https://image.pollinations.ai/prompt/{encoded}"
+        f"?width={width}&height={height}&model={encoded_model}&nologo=true&enhance=false"
+    )
 
-    # Pre-flight check with a fast HEAD/GET request to verify the service is reachable
+    timeout_cfg = httpx.Timeout(connect=8.0, read=12.0, write=8.0, pool=8.0)
+
     try:
-        async with httpx.AsyncClient(timeout=12.0, follow_redirects=True) as client:
-            resp = await client.get(image_url)
+        async with httpx.AsyncClient(timeout=timeout_cfg, follow_redirects=True) as client:
+            resp = None
+            for attempt in range(2):
+                try:
+                    resp = await asyncio.wait_for(client.get(image_url), timeout=15.0)
+                except httpx.ConnectError as conn_err:
+                    if attempt == 0:
+                        logger.warning(f"[ImageGeneration] Transient connect error, retrying once: {mask_secrets(conn_err)}")
+                        await asyncio.sleep(0.5)
+                        continue
+                    raise
 
-            # ── Pollinations rate-limit / promo card detection ─────────────────
-            # Rate-limited responses are typically tiny PNGs or HTML pages served
-            # with a non-image content-type.  Reject anything that:
-            #   (a) is not an image MIME type, OR
-            #   (b) is suspiciously small (< 3 kB — real images are always larger)
+                if resp.status_code in (502, 503, 504) and attempt == 0:
+                    logger.warning(f"[ImageGeneration] Transient HTTP {resp.status_code}, retrying once.")
+                    await asyncio.sleep(0.5)
+                    continue
+                break
+
             content_type = resp.headers.get("content-type", "").lower().split(";")[0].strip()
             is_image_ct = content_type.startswith("image/")
             is_too_small = len(resp.content) < 3000
@@ -76,7 +109,7 @@ async def generate_ai_image(
                     "enhanced_prompt": enhanced_prompt,
                     "width": width,
                     "height": height,
-                    "model": model,
+                    "model": safe_model,
                     "size_bytes": len(resp.content),
                 }
 
@@ -95,22 +128,28 @@ async def generate_ai_image(
                 }
 
             logger.warning(f"[ImageGeneration] Provider returned status {resp.status_code}")
+            if resp.status_code == 429:
+                return {
+                    "success": False,
+                    "error": "Image generation is currently rate-limited. Please try again in a moment.",
+                    "url": None,
+                }
             return {
                 "success": False,
-                "error": f"Image generation service returned status {resp.status_code}",
+                "error": sanitize_error_for_client(f"HTTP {resp.status_code}", context="image"),
                 "url": None,
             }
-    except httpx.TimeoutException:
+    except (httpx.TimeoutException, asyncio.TimeoutError):
         logger.error("[ImageGeneration] Generation timed out after 12s")
         return {
             "success": False,
             "error": "Image generation timed out. The model server might be busy, please retry.",
-            "url": None
+            "url": None,
         }
     except Exception as e:
-        logger.error(f"[ImageGeneration] Exception during generation: {e}")
+        logger.error(f"[ImageGeneration] Exception during generation: {mask_secrets(e)}", exc_info=True)
         return {
             "success": False,
-            "error": f"Failed to connect to image generation engine: {str(e)}",
-            "url": None
+            "error": sanitize_error_for_client(e, context="image"),
+            "url": None,
         }

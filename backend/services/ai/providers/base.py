@@ -1,6 +1,18 @@
+import asyncio
 from abc import ABC, abstractmethod
 from typing import AsyncGenerator, Dict, Any, List, Optional
 from pydantic import BaseModel
+
+
+async def iter_async_with_timeout(agen: AsyncGenerator[Any, None], timeout_s: float):
+    """Iterate an async generator with a per-chunk timeout so stalled streams never hang workers."""
+    ait = agen.__aiter__()
+    while True:
+        try:
+            item = await asyncio.wait_for(ait.__anext__(), timeout=timeout_s)
+        except StopAsyncIteration:
+            break
+        yield item
 
 class AIResponse(BaseModel):
     content: str

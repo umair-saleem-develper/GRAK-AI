@@ -8,11 +8,14 @@ def send_otp_email(email: str, otp: str):
     """
     Sends an OTP email using Brevo's REST API.
     """
-    brevo_api_key = os.getenv("BREVO_API_KEY")
-    sender_email = os.getenv("BREVO_SENDER_EMAIL")
+    brevo_api_key = (os.getenv("BREVO_API_KEY") or "").strip()
+    sender_email = (os.getenv("BREVO_SENDER_EMAIL") or "").strip()
 
     if not brevo_api_key or not sender_email:
-        logger.warning(f"[DEV FALLBACK] Generated OTP for {email}: {otp}. Brevo is not configured.")
+        if os.getenv("ALLOW_DEV_OTP_LOG", "").lower() == "true" and os.getenv("ENV", "development").lower() != "production":
+            logger.warning(f"[DEV FALLBACK] Generated OTP for {email}: {otp}. Brevo is not configured.")
+        else:
+            logger.warning("[EmailService] Brevo email provider is not configured; OTP email skipped.")
         return True
 
     html_content = f"""
@@ -91,11 +94,11 @@ def send_otp_email(email: str, otp: str):
         )
         
         if not response.ok:
-            logger.error(f"Failed to send email via Brevo. Status: {response.status_code}, Body: {response.text}")
-            raise Exception("Failed to send OTP email via Brevo API")
-            
-        logger.info(f"OTP email successfully sent to {email}")
+            logger.error(f"Failed to send email via Brevo. Status: {response.status_code}")
+            raise Exception("Email delivery service failed")
+
+        logger.info("OTP email sent successfully.")
         return True
     except Exception as e:
-        logger.error(f"Error sending email: {str(e)}")
+        logger.error("Error sending OTP email", exc_info=True)
         raise e

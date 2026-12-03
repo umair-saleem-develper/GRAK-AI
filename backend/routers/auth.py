@@ -1,6 +1,7 @@
 from fastapi import APIRouter, Depends, HTTPException, status, Request, Response
 from sqlalchemy.orm import Session
 from datetime import datetime, timedelta
+import logging
 import uuid
 import hashlib
 import secrets
@@ -12,9 +13,11 @@ from services import auth
 from services.audit import log_auth_event, get_client_ip, get_user_agent
 from services.firebase_service import verify_firebase_token
 from services.email_service import send_otp_email
+from services.security_utils import mask_secrets
 from config import settings
 from middleware import limiter
 
+logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/auth", tags=["auth"])
 
 def hash_token(token: str) -> str:
@@ -29,8 +32,10 @@ def firebase_login(request: Request, response: Response, db: Session = Depends(g
     auth_header = request.headers.get("Authorization")
     if not auth_header or not auth_header.startswith("Bearer "):
         raise HTTPException(status_code=401, detail="Missing or invalid Authorization header")
-    
-    token = auth_header.split(" ")[1]
+
+    token = auth_header[7:].strip()
+    if not token or len(token) > 4096:
+        raise HTTPException(status_code=401, detail="Missing or invalid Authorization header")
     
     try:
         decoded_token = verify_firebase_token(token)
@@ -92,13 +97,15 @@ def firebase_login(request: Request, response: Response, db: Session = Depends(g
         
         return {"success": True, "data": {"access_token": access_token}, "error": None}
         
+    except HTTPException:
+        raise
     except ValueError as e:
-        log_auth_event(db, "Login", "failure", ip=ip, user_agent=ua, metadata={"error": str(e)})
+        log_auth_event(db, "Login", "failure", ip=ip, user_agent=ua, metadata={"error": mask_secrets(e)[:200]})
         raise HTTPException(status_code=401, detail="Invalid Firebase token")
     except Exception as e:
-        print(f"Exception in firebase_login: {e}")
-        log_auth_event(db, "Login", "failure", ip=ip, user_agent=ua, metadata={"error": "Token verification failed", "details": str(e)})
-        raise HTTPException(status_code=401, detail=f"Authentication failed: {str(e)}")
+        logger.warning(f"[Auth] Firebase login failed: {mask_secrets(e)}", exc_info=True)
+        log_auth_event(db, "Login", "failure", ip=ip, user_agent=ua, metadata={"error": "Token verification failed"})
+        raise HTTPException(status_code=401, detail="Authentication failed. Please sign in again.")
 
 @router.post("/refresh")
 @limiter.limit("10/minute")

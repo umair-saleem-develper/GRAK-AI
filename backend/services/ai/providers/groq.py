@@ -1,65 +1,93 @@
 import os
+import asyncio
 from typing import AsyncGenerator, Dict, Any, List
 from groq import AsyncGroq
-from .base import BaseAIProvider, AIResponse, AIStreamChunk
+from .base import BaseAIProvider, AIResponse, AIStreamChunk, iter_async_with_timeout
+from services.security_utils import normalize_api_key, mask_secrets
+
+_DEFAULT_GROQ_TIMEOUT = float(os.getenv("AI_REQUEST_TIMEOUT_SECONDS", "45"))
+
 
 class GroqProvider(BaseAIProvider):
     def __init__(self, api_key: str = None):
-        self.api_key = api_key or os.getenv("GROQ_API_KEY")
+        self.api_key = normalize_api_key(api_key or os.getenv("GROQ_API_KEY"))
         if not self.api_key:
-            raise ValueError("GROQ_API_KEY is not set")
-        self.client = AsyncGroq(api_key=self.api_key)
+            raise ValueError("Groq credentials missing or invalid format")
+        try:
+            self.client = AsyncGroq(
+                api_key=self.api_key,
+                timeout=_DEFAULT_GROQ_TIMEOUT,
+                max_retries=1,
+            )
+        except Exception as exc:
+            raise ValueError(f"Groq client initialization failed: {mask_secrets(exc)}")
 
     @property
     def provider_name(self) -> str:
         return "groq"
 
     async def chat(self, messages: List[Dict[str, Any]], model: str, **kwargs) -> AIResponse:
-        clean_msgs = [{"role": m["role"], "content": m.get("content", "")} for m in messages]
-        completion = await self.client.chat.completions.create(
-            model=model,
-            messages=clean_msgs,
-            stream=False,
-            **kwargs
+        clean_msgs = [
+            {"role": m.get("role", "user"), "content": m.get("content", "") or ""}
+            for m in messages
+        ]
+        completion = await asyncio.wait_for(
+            self.client.chat.completions.create(
+                model=model,
+                messages=clean_msgs,
+                stream=False,
+                **kwargs,
+            ),
+            timeout=_DEFAULT_GROQ_TIMEOUT,
         )
-        
-        usage = completion.usage
-        prompt_tokens = usage.prompt_tokens if usage else 0
-        completion_tokens = usage.completion_tokens if usage else 0
-        total_tokens = usage.total_tokens if usage else 0
+
+        choices = getattr(completion, "choices", None) or []
+        if not choices:
+            raise ValueError("Groq returned empty choices")
+
+        usage = getattr(completion, "usage", None)
+        prompt_tokens = (getattr(usage, "prompt_tokens", 0) or 0) if usage else 0
+        completion_tokens = (getattr(usage, "completion_tokens", 0) or 0) if usage else 0
+        total_tokens = (getattr(usage, "total_tokens", 0) or 0) if usage else 0
 
         return AIResponse(
-            content=completion.choices[0].message.content or "",
+            content=(getattr(choices[0].message, "content", None) or "").strip(),
             prompt_tokens=prompt_tokens,
             completion_tokens=completion_tokens,
             total_tokens=total_tokens,
             model=model,
-            provider=self.provider_name
+            provider=self.provider_name,
         )
 
     async def stream(self, messages: List[Dict[str, Any]], model: str, **kwargs) -> AsyncGenerator[AIStreamChunk, None]:
-        clean_msgs = [{"role": m["role"], "content": m.get("content", "")} for m in messages]
-        stream = await self.client.chat.completions.create(
-            model=model,
-            messages=clean_msgs,
-            stream=True,
-            **kwargs
+        clean_msgs = [
+            {"role": m.get("role", "user"), "content": m.get("content", "") or ""}
+            for m in messages
+        ]
+        stream = await asyncio.wait_for(
+            self.client.chat.completions.create(
+                model=model,
+                messages=clean_msgs,
+                stream=True,
+                **kwargs,
+            ),
+            timeout=_DEFAULT_GROQ_TIMEOUT,
         )
-        
-        # Groq currently doesn't natively send usage in streaming chunks via OpenAI standard flawlessly in all models,
-        # but if it does (stream_options={"include_usage": True}), we capture it.
+
         prompt_tokens = 0
         completion_tokens = 0
         total_tokens = 0
 
-        async for chunk in stream:
-            content = chunk.choices[0].delta.content if chunk.choices and chunk.choices[0].delta.content else ""
-            
-            # If usage is provided in the final chunk (OpenAI style)
-            if hasattr(chunk, 'usage') and chunk.usage:
-                prompt_tokens = chunk.usage.prompt_tokens or 0
-                completion_tokens = chunk.usage.completion_tokens or 0
-                total_tokens = chunk.usage.total_tokens or 0
+        async for chunk in iter_async_with_timeout(stream, _DEFAULT_GROQ_TIMEOUT):
+            choices = getattr(chunk, "choices", None) or []
+            delta = getattr(choices[0], "delta", None) if choices else None
+            content = (getattr(delta, "content", None) or "") if delta else ""
+
+            usage = getattr(chunk, "usage", None)
+            if usage:
+                prompt_tokens = getattr(usage, "prompt_tokens", 0) or 0
+                completion_tokens = getattr(usage, "completion_tokens", 0) or 0
+                total_tokens = getattr(usage, "total_tokens", 0) or 0
 
             yield AIStreamChunk(
                 content=content,
@@ -68,7 +96,7 @@ class GroqProvider(BaseAIProvider):
                 completion_tokens=completion_tokens,
                 total_tokens=total_tokens,
                 model=model,
-                provider=self.provider_name
+                provider=self.provider_name,
             )
 
         yield AIStreamChunk(content="", is_done=True, model=model, provider=self.provider_name)

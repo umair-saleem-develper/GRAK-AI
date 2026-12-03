@@ -1,12 +1,14 @@
 import os
+import logging
 import requests
 from dotenv import load_dotenv
+from services.security_utils import normalize_api_key, mask_secrets
 
 load_dotenv()
+logger = logging.getLogger(__name__)
 
-API_KEY = os.environ.get("HUGGINGFACE_API_KEY") or os.environ.get("HUGGING_FACE_API_KEY")
 API_URL = "https://api-inference.huggingface.co/models/stabilityai/stable-diffusion-xl-base-1.0"
-HEADERS = {"Authorization": f"Bearer {API_KEY}"} if API_KEY else {}
+
 
 def generate_image(prompt: str, output_path: str) -> bool:
     """
@@ -14,21 +16,26 @@ def generate_image(prompt: str, output_path: str) -> bool:
     Saves the image to output_path.
     Returns True on success, False on failure.
     """
-    if not API_KEY:
-        print("Warning: HUGGING_FACE_API_KEY not found. Using mock image.")
+    api_key = normalize_api_key(os.environ.get("HUGGINGFACE_API_KEY") or os.environ.get("HUGGING_FACE_API_KEY"))
+    if not api_key:
+        logger.warning("[HuggingFace] Image generation skipped: API key missing.")
         return False
-        
+
     try:
-        response = requests.post(API_URL, headers=HEADERS, json={"inputs": prompt})
-        if response.status_code == 200:
-            with open(output_path, 'wb') as f:
+        headers = {"Authorization": f"Bearer {api_key}"}
+        response = requests.post(API_URL, headers=headers, json={"inputs": (prompt or "")[:2000]}, timeout=(10, 45))
+        if response.status_code == 200 and response.content:
+            ctype = response.headers.get("content-type", "").lower()
+            if ctype and not ctype.startswith("image/") and "octet-stream" not in ctype:
+                logger.warning(f"[HuggingFace] Unexpected content-type: {ctype}")
+                return False
+            with open(output_path, "wb") as f:
                 f.write(response.content)
             return True
-        else:
-            print(f"Hugging Face API Error: {response.status_code} - {response.text}")
-            return False
+        logger.warning(f"[HuggingFace] API Error HTTP {response.status_code}")
+        return False
     except Exception as e:
-        print(f"Hugging Face Request Error: {e}")
+        logger.warning(f"[HuggingFace] Request Error: {mask_secrets(e)}")
         return False
 
 def generate_text(prompt: str) -> str:

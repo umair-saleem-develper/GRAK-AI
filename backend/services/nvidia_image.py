@@ -30,11 +30,20 @@ import os
 import re
 import uuid
 import base64
+import asyncio
 import logging
 import httpx
 from typing import Dict, Any, List, Tuple
 
 from services.image_generation import generate_ai_image as _pollinations
+from services.security_utils import (
+    MAX_IMAGE_PROMPT_CHARS,
+    MAX_IMAGE_RAW_BYTES,
+    clamp_image_dimensions,
+    mask_secrets,
+    normalize_api_key,
+    sanitize_error_for_client,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -49,8 +58,7 @@ NVIDIA_TIMEOUT_SECONDS = 60.0
 
 
 def _clean_env_key(var_name: str) -> str:
-    val = os.getenv(var_name, "").strip().strip('"').strip("'").lstrip("=")
-    return val
+    return normalize_api_key(os.getenv(var_name, ""))
 
 
 def _get_key_candidates() -> List[Tuple[str, str]]:
@@ -240,19 +248,42 @@ async def _call_nvidia_nim(
         f"key_source={key_source} prompt='{enhanced_prompt[:80]}'"
     )
 
+    timeout_cfg = httpx.Timeout(connect=10.0, read=NVIDIA_TIMEOUT_SECONDS, write=15.0, pool=10.0)
+    response = None
+
     try:
-        async with httpx.AsyncClient(timeout=NVIDIA_TIMEOUT_SECONDS) as client:
-            response = await client.post(NVIDIA_INVOKE_URL, headers=headers, json=payload)
+        async with httpx.AsyncClient(timeout=timeout_cfg) as client:
+            for attempt in range(2):
+                try:
+                    response = await asyncio.wait_for(
+                        client.post(NVIDIA_INVOKE_URL, headers=headers, json=payload),
+                        timeout=NVIDIA_TIMEOUT_SECONDS + 5.0,
+                    )
+                except httpx.ConnectError as conn_err:
+                    if attempt == 0:
+                        logger.warning(f"[NVIDIA] Transient connect error ({key_source}), retrying once: {mask_secrets(conn_err)}")
+                        await asyncio.sleep(0.5)
+                        continue
+                    raise
+
+                if response.status_code in (502, 503, 504) and attempt == 0:
+                    logger.warning(f"[NVIDIA] Transient HTTP {response.status_code} ({key_source}), retrying once.")
+                    await asyncio.sleep(0.5)
+                    continue
+                break
 
             if response.status_code == 422:
                 logger.warning(
-                    f"[NVIDIA] HTTP 422 schema mismatch with full params ({response.text[:200]}). "
+                    f"[NVIDIA] HTTP 422 schema mismatch with full params ({mask_secrets(response.text[:200])}). "
                     f"Retrying {NVIDIA_MODEL_ID} with minimal prompt-only payload."
                 )
-                response = await client.post(
-                    NVIDIA_INVOKE_URL,
-                    headers=headers,
-                    json={"prompt": enhanced_prompt},
+                response = await asyncio.wait_for(
+                    client.post(
+                        NVIDIA_INVOKE_URL,
+                        headers=headers,
+                        json={"prompt": enhanced_prompt},
+                    ),
+                    timeout=NVIDIA_TIMEOUT_SECONDS + 5.0,
                 )
 
         logger.info(
@@ -260,14 +291,27 @@ async def _call_nvidia_nim(
         )
 
         if response.status_code == 200:
-            data = response.json()
+            try:
+                data = response.json()
+            except Exception as json_err:
+                logger.warning(f"[NVIDIA] Malformed JSON response ({key_source}): {mask_secrets(json_err)}")
+                return None, "Malformed upstream JSON response"
+
+            if not isinstance(data, dict):
+                logger.warning(f"[NVIDIA] Non-dict JSON payload ({key_source}): {type(data).__name__}")
+                return None, "Invalid upstream JSON structure"
+
             b64, direct_url = _extract_nvidia_image(data, enhanced_prompt)
 
             if b64:
                 if "," in b64:
                     b64 = b64.split(",", 1)[1]
                 try:
+                    if len(b64) > MAX_IMAGE_RAW_BYTES * 2:
+                        return None, "Decoded image exceeds size limit"
                     img_bytes = base64.b64decode(b64)
+                    if not img_bytes or len(img_bytes) > MAX_IMAGE_RAW_BYTES * 2:
+                        return None, "Invalid decoded image payload size"
                     fname = f"nvidia_{uuid.uuid4().hex[:12]}.png"
                     with open(os.path.join(DOWNLOADS_DIR, fname), "wb") as f:
                         f.write(img_bytes)
@@ -278,11 +322,11 @@ async def _call_nvidia_nim(
                     )
                     return image_url, None
                 except Exception as e:
-                    err = f"base64 decode failed: {e}"
+                    err = f"base64 decode failed: {mask_secrets(e)}"
                     logger.error(f"[NVIDIA] {err}")
-                    return None, err
+                    return None, "Image decode error"
 
-            if direct_url:
+            if direct_url and isinstance(direct_url, str) and direct_url.startswith("https://"):
                 logger.info(
                     f"[NVIDIA] SUCCESS provider=nvidia model={NVIDIA_MODEL_ID} "
                     f"key_source={key_source} direct_url=true"
@@ -290,25 +334,25 @@ async def _call_nvidia_nim(
                 return direct_url, None
 
             err = f"Unrecognised response keys: {list(data.keys())}"
-            logger.warning(f"[NVIDIA] {err} | body[:300]={response.text[:300]}")
-            return None, err
+            logger.warning(f"[NVIDIA] {err} | body[:300]={mask_secrets(response.text[:300])}")
+            return None, "Unrecognized response format"
 
-        err = f"HTTP {response.status_code} from NVIDIA ({key_source}) — body: {response.text[:400]}"
-        logger.warning(f"[NVIDIA] FAILED {err}")
-        return None, err
+        logger.warning(
+            f"[NVIDIA] FAILED HTTP {response.status_code} ({key_source}) — body: {mask_secrets(response.text[:400])}"
+        )
+        return None, f"HTTP {response.status_code}"
 
-    except httpx.TimeoutException:
+    except (httpx.TimeoutException, asyncio.TimeoutError):
         err = f"Request timed out after {int(NVIDIA_TIMEOUT_SECONDS)}s ({key_source})"
         logger.error(f"[NVIDIA] {err}")
-        return None, err
+        return None, "timeout"
     except _ContentFilteredError:
         # Re-raise so the caller (generate_nvidia_image) can handle CONTENT_FILTERED
         # with auto-sanitize logic.  Do NOT swallow it here.
         raise
     except Exception as exc:
-        err = f"{key_source} exception: {exc}"
-        logger.error(f"[NVIDIA] Exception: {exc}")
-        return None, err
+        logger.error(f"[NVIDIA] Exception ({key_source}): {mask_secrets(exc)}", exc_info=True)
+        return None, "exception"
 
 
 # ── Main function ─────────────────────────────────────────────────────────────
@@ -323,15 +367,19 @@ async def generate_nvidia_image(
     (falling back to NVIDIA_API_KEY if NVIDIA_API_KEY2 is absent or fails).
     Automatic fallback: Pollinations on error / 4xx / 5xx / 429 / timeout.
     """
-    raw = prompt.strip() if prompt else ""
+    raw = (prompt or "").strip()
     if not raw:
         return {"success": False, "error": "Empty prompt", "url": None, "provider": "none"}
 
+    if len(raw) > MAX_IMAGE_PROMPT_CHARS:
+        raw = raw[:MAX_IMAGE_PROMPT_CHARS].rsplit(" ", 1)[0]
+
+    width, height = clamp_image_dimensions(width, height)
     enhanced = _clean_prompt(raw)
     key_candidates = _get_key_candidates()
 
     if not key_candidates:
-        reason = "NVIDIA_API_KEY2 / NVIDIA_API_KEY missing or does not start with 'nvapi-'"
+        reason = "NVIDIA credentials missing or invalid format"
         logger.warning(f"[NVIDIA] {reason}")
         return await _fallback(raw, reason, width, height, use_fallback_on_error)
 
@@ -355,12 +403,12 @@ async def generate_nvidia_image(
             try:
                 image_url, err = await _call_nvidia_nim(api_key, key_source, sanitized, width, height)
             except _ContentFilteredError:
-                last_error = "CONTENT_FILTERED (sanitized prompt also filtered)"
+                last_error = "CONTENT_FILTERED"
                 logger.warning(
                     f"[NVIDIA] CONTENT_FILTERED persists after sanitisation "
                     f"({key_source}). Falling back."
                 )
-                continue  # try next key or fall through to _fallback
+                continue
 
             if image_url:
                 return {
@@ -397,14 +445,23 @@ async def _fallback(
     height: int,
     enabled: bool,
 ) -> Dict[str, Any]:
-    """Logs a WARNING then calls Pollinations. Never silent."""
+    """Logs a WARNING then calls Pollinations. Returns only sanitized error strings."""
     if not enabled:
-        return {"success": False, "error": reason, "url": None, "provider": "none", "model": "none"}
+        return {
+            "success": False,
+            "error": sanitize_error_for_client(reason, context="image"),
+            "url": None,
+            "provider": "none",
+            "model": "none",
+        }
 
-    logger.warning(
-        f"[NVIDIA] ⚠ FALLBACK → Pollinations. Reason: {reason}"
-    )
-    result = await _pollinations(raw_prompt, width=width, height=height)
+    logger.warning(f"[NVIDIA] ⚠ FALLBACK → Pollinations. Reason: {reason}")
+    try:
+        result = await _pollinations(raw_prompt, width=width, height=height)
+    except Exception as exc:
+        logger.warning(f"[NVIDIA] Pollinations fallback exception: {mask_secrets(exc)}")
+        result = {"success": False, "error": "unavailable"}
+
     if result.get("success"):
         logger.info(f"[NVIDIA] Fallback succeeded via Pollinations for prompt='{raw_prompt[:60]}'")
         return {
@@ -418,7 +475,7 @@ async def _fallback(
         }
     return {
         "success": False,
-        "error": f"NVIDIA ({reason}) and Pollinations fallback both failed",
+        "error": sanitize_error_for_client(result.get("error") or reason, context="image"),
         "url": None,
         "provider": "none",
         "model": "none",

@@ -1,65 +1,91 @@
 import os
+import asyncio
 from typing import AsyncGenerator, Dict, Any, List
 from openai import AsyncOpenAI
-from .base import BaseAIProvider, AIResponse, AIStreamChunk
+from .base import BaseAIProvider, AIResponse, AIStreamChunk, iter_async_with_timeout
+from services.security_utils import normalize_api_key, mask_secrets
+
+_DEFAULT_OR_TIMEOUT = float(os.getenv("AI_REQUEST_TIMEOUT_SECONDS", "45"))
+
 
 class OpenRouterProvider(BaseAIProvider):
     def __init__(self, api_key: str = None):
-        self.api_key = api_key or os.getenv("OPENROUTER_API_KEY")
+        self.api_key = normalize_api_key(api_key or os.getenv("OPENROUTER_API_KEY"))
         if not self.api_key:
-            raise ValueError("OPENROUTER_API_KEY is not set")
-        
-        self.client = AsyncOpenAI(
-            api_key=self.api_key,
-            base_url="https://openrouter.ai/api/v1",
-            timeout=60.0,
-        )
+            raise ValueError("OpenRouter credentials missing or invalid format")
+
+        try:
+            self.client = AsyncOpenAI(
+                api_key=self.api_key,
+                base_url="https://openrouter.ai/api/v1",
+                timeout=_DEFAULT_OR_TIMEOUT,
+                max_retries=1,
+            )
+        except Exception as exc:
+            raise ValueError(f"OpenRouter client initialization failed: {mask_secrets(exc)}")
 
     @property
     def provider_name(self) -> str:
         return "openrouter"
 
     async def chat(self, messages: List[Dict[str, str]], model: str, **kwargs) -> AIResponse:
-        # Some models on OpenRouter require 'HTTP-Referer' headers, but OpenAI client handles standard kwargs.
-        completion = await self.client.chat.completions.create(
-            model=model,
-            messages=messages,
-            stream=False,
-            **kwargs
+        clean_msgs = [
+            {"role": m.get("role", "user"), "content": m.get("content", "") or ""}
+            for m in messages
+        ]
+        completion = await asyncio.wait_for(
+            self.client.chat.completions.create(
+                model=model,
+                messages=clean_msgs,
+                stream=False,
+                **kwargs,
+            ),
+            timeout=_DEFAULT_OR_TIMEOUT,
         )
-        
-        usage = completion.usage
-        prompt_tokens = getattr(usage, "prompt_tokens", 0) if usage else 0
-        completion_tokens = getattr(usage, "completion_tokens", 0) if usage else 0
-        total_tokens = getattr(usage, "total_tokens", 0) if usage else 0
+
+        choices = getattr(completion, "choices", None) or []
+        if not choices:
+            raise ValueError("OpenRouter returned empty choices")
+
+        usage = getattr(completion, "usage", None)
+        prompt_tokens = (getattr(usage, "prompt_tokens", 0) or 0) if usage else 0
+        completion_tokens = (getattr(usage, "completion_tokens", 0) or 0) if usage else 0
+        total_tokens = (getattr(usage, "total_tokens", 0) or 0) if usage else 0
 
         return AIResponse(
-            content=completion.choices[0].message.content or "",
+            content=(getattr(choices[0].message, "content", None) or "").strip(),
             prompt_tokens=prompt_tokens,
             completion_tokens=completion_tokens,
             total_tokens=total_tokens,
             model=model,
-            provider=self.provider_name
+            provider=self.provider_name,
         )
 
     async def stream(self, messages: List[Dict[str, str]], model: str, **kwargs) -> AsyncGenerator[AIStreamChunk, None]:
-        stream = await self.client.chat.completions.create(
-            model=model,
-            messages=messages,
-            stream=True,
-            stream_options={"include_usage": True},
-            **kwargs
+        clean_msgs = [
+            {"role": m.get("role", "user"), "content": m.get("content", "") or ""}
+            for m in messages
+        ]
+        stream = await asyncio.wait_for(
+            self.client.chat.completions.create(
+                model=model,
+                messages=clean_msgs,
+                stream=True,
+                stream_options={"include_usage": True},
+                **kwargs,
+            ),
+            timeout=_DEFAULT_OR_TIMEOUT,
         )
 
         prompt_tokens = 0
         completion_tokens = 0
         total_tokens = 0
 
-        async for chunk in stream:
-            content = ""
-            if chunk.choices and len(chunk.choices) > 0:
-                content = chunk.choices[0].delta.content or ""
-                
+        async for chunk in iter_async_with_timeout(stream, _DEFAULT_OR_TIMEOUT):
+            choices = getattr(chunk, "choices", None) or []
+            delta = getattr(choices[0], "delta", None) if choices else None
+            content = (getattr(delta, "content", None) or "") if delta else ""
+
             if getattr(chunk, "usage", None):
                 prompt_tokens = chunk.usage.prompt_tokens or 0
                 completion_tokens = chunk.usage.completion_tokens or 0
@@ -72,7 +98,7 @@ class OpenRouterProvider(BaseAIProvider):
                 completion_tokens=completion_tokens,
                 total_tokens=total_tokens,
                 model=model,
-                provider=self.provider_name
+                provider=self.provider_name,
             )
 
         yield AIStreamChunk(content="", is_done=True, model=model, provider=self.provider_name)

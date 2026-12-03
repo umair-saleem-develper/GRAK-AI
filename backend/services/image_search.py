@@ -2,6 +2,7 @@ import os
 import time
 import urllib.parse
 import httpx
+from services.security_utils import validate_remote_image_url
 
 # In-memory cache with 24-hour TTL: cache_key -> (timestamp, data)
 _IMAGE_CACHE: dict[str, tuple[float, list[dict]]] = {}
@@ -17,23 +18,30 @@ def build_fallback_image_url(query: str, width: int = 800, height: int = 600) ->
 
 async def verify_image_url(url: str, timeout: float = 3.0) -> bool:
     """
-    Pre-flight verify image URL:
+    Pre-flight verify image URL with SSRF guard:
+    - Must pass remote URL / IP safety checks
     - Must return HTTP 200
     - content-type starts with 'image/'
     - size > 5120 bytes (5KB)
     """
-    if not url or not url.startswith("http"):
+    if not url or not url.startswith(("http://", "https://")):
         return False
-    # Local or internal bypass
-    if "pollinations.ai" in url or "gstatic.com" in url or "wikimedia.org" in url:
+    # Fast-path explicitly trusted domains when host matches strictly
+    parsed = urllib.parse.urlparse(url)
+    host = (parsed.hostname or "").lower()
+    if host == "image.pollinations.ai" or host.endswith((".gstatic.com", ".wikimedia.org")):
         return True
+
+    is_safe, _ = validate_remote_image_url(url, allow_http=True)
+    if not is_safe:
+        return False
 
     headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
         "Accept": "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8"
     }
     try:
-        async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as client:
+        async with httpx.AsyncClient(timeout=timeout, follow_redirects=False) as client:
             # First try HEAD
             resp = await client.head(url, headers=headers)
             if resp.status_code == 405 or resp.status_code == 403:

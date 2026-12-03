@@ -1,4 +1,5 @@
 import os
+import re
 import json
 import asyncio
 import base64
@@ -7,14 +8,22 @@ import time
 import httpx
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 from services.ai.identity import GRAK_VOICE_IDENTITY_PROMPT
+from services.security_utils import (
+    MAX_VOICE_HISTORY_TURNS,
+    MAX_VOICE_TRANSCRIPT_CHARS,
+    MAX_VOICE_WS_FRAME_CHARS,
+    SlidingWindowRateLimiter,
+    mask_secrets,
+    normalize_api_key,
+    sanitize_error_for_client,
+    strip_control_chars,
+)
 
 logger = logging.getLogger("grak_voice")
 logger.setLevel(logging.INFO)
 router = APIRouter()
 
-DEEPGRAM_API_KEY = os.environ.get("DEEPGRAM_API_KEY", "")
-GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "")
-OPENROUTER_API_KEY = os.environ.get("OPENROUTER_API_KEY", "")
+_voice_turn_limiter = SlidingWindowRateLimiter()
 
 VOICE_SYSTEM = (
     f"{GRAK_VOICE_IDENTITY_PROMPT} "
@@ -24,18 +33,48 @@ VOICE_SYSTEM = (
     "Speak naturally as if talking to a person."
 )
 
+
+def _is_ws_origin_allowed(origin: str) -> bool:
+    """Validate browser Origin header on WebSocket handshake if present."""
+    if not origin:
+        return True
+    origin_clean = origin.strip().rstrip("/")
+    raw_origins = os.environ.get("ALLOWED_ORIGINS", os.environ.get("CORS_ORIGINS", ""))
+    if raw_origins:
+        allowed = [o.strip().rstrip("/") for o in raw_origins.split(",") if o.strip()]
+        if "*" in allowed or origin_clean in allowed:
+            return True
+    elif origin_clean in (
+        "http://localhost:3000",
+        "http://127.0.0.1:3000",
+        "http://localhost:8001",
+    ):
+        return True
+
+    regex = os.environ.get(
+        "CORS_ORIGIN_REGEX",
+        r"^https://[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)*\.vercel\.app$",
+    )
+    try:
+        if re.match(regex, origin_clean):
+            return True
+    except re.error:
+        pass
+    return False
+
+
 # ──────────────────────────────────────────────
 # FAST VOICE LLM — Groq primary, OpenRouter fallback
 # ──────────────────────────────────────────────
 async def generate_voice_response(messages: list, turn_id: str) -> tuple[str, str]:
     """
-    Fast voice LLM path. Async HTTP, Groq primary (qwen/qwen3.8-27b ~1-2s),
-    OpenRouter fallback. Returns (reply_text, provider_name).
+    Fast voice LLM path. Async HTTP, Groq primary, OpenRouter fallback.
+    Returns (reply_text, provider_name).
     """
-    payload = [{"role": "system", "content": VOICE_SYSTEM}] + messages[-6:]  # last 3 turns
+    payload = [{"role": "system", "content": VOICE_SYSTEM}] + messages[-6:]
 
     # ── 1. Groq (fastest) ──────────────────────────────────
-    groq_key = GROQ_API_KEY or os.environ.get("GROQ_API_KEY", "")
+    groq_key = normalize_api_key(os.environ.get("GROQ_API_KEY", ""))
     if groq_key:
         t0 = time.time()
         try:
@@ -44,7 +83,7 @@ async def generate_voice_response(messages: list, turn_id: str) -> tuple[str, st
                     "https://api.groq.com/openai/v1/chat/completions",
                     headers={"Authorization": f"Bearer {groq_key}", "Content-Type": "application/json"},
                     json={
-                        "model": "qwen/qwen3.8-27b",
+                        "model": os.environ.get("GROQ_VOICE_MODEL", "qwen/qwen3.8-27b"),
                         "messages": payload,
                         "max_tokens": 120,
                         "temperature": 0.6,
@@ -52,18 +91,19 @@ async def generate_voice_response(messages: list, turn_id: str) -> tuple[str, st
                 )
                 t1 = time.time()
                 if res.status_code == 200:
-                    text = res.json()["choices"][0]["message"]["content"] or ""
+                    choices = res.json().get("choices") or []
+                    text = (choices[0].get("message", {}).get("content") or "") if choices else ""
                     text = text.replace("**", "").replace("*", "").replace("`", "").strip()
                     if text:
                         logger.info(f"[{turn_id}] LLM=Groq/qwen latency={t1-t0:.2f}s reply={text[:60]}")
                         return text, "Groq/qwen"
                 else:
-                    logger.warning(f"[{turn_id}] Groq error {res.status_code}: {res.text[:100]}")
+                    logger.warning(f"[{turn_id}] Groq HTTP {res.status_code}")
         except Exception as e:
-            logger.warning(f"[{turn_id}] Groq exception: {e}")
+            logger.warning(f"[{turn_id}] Groq exception: {mask_secrets(e)}")
 
     # ── 2. OpenRouter fallback ─────────────────────────────
-    or_key = OPENROUTER_API_KEY or os.environ.get("OPENROUTER_API_KEY", "")
+    or_key = normalize_api_key(os.environ.get("OPENROUTER_API_KEY", ""))
     if or_key:
         t0 = time.time()
         try:
@@ -84,16 +124,17 @@ async def generate_voice_response(messages: list, turn_id: str) -> tuple[str, st
                 )
                 t1 = time.time()
                 if res.status_code == 200:
-                    msg = res.json()["choices"][0]["message"]
+                    choices = res.json().get("choices") or []
+                    msg = choices[0].get("message", {}) if choices else {}
                     text = (msg.get("content") or msg.get("reasoning") or "").strip()
                     text = text.replace("**", "").replace("*", "").replace("`", "").strip()
                     if text:
                         logger.info(f"[{turn_id}] LLM=OR/llama latency={t1-t0:.2f}s reply={text[:60]}")
                         return text, "OpenRouter/llama"
                 else:
-                    logger.warning(f"[{turn_id}] OpenRouter error {res.status_code}: {res.text[:100]}")
+                    logger.warning(f"[{turn_id}] OpenRouter HTTP {res.status_code}")
         except Exception as e:
-            logger.warning(f"[{turn_id}] OpenRouter exception: {e}")
+            logger.warning(f"[{turn_id}] OpenRouter exception: {mask_secrets(e)}")
 
     # ── 3. Hard fallback ──────────────────────────────────
     logger.error(f"[{turn_id}] All LLM providers failed — using fallback reply")
@@ -105,11 +146,11 @@ async def generate_voice_response(messages: list, turn_id: str) -> tuple[str, st
 # ──────────────────────────────────────────────
 async def text_to_speech_deepgram(text: str, turn_id: str) -> bytes:
     """Converts text to MP3 audio using Deepgram TTS (Aura Asteria model)."""
-    api_key = DEEPGRAM_API_KEY or os.environ.get("DEEPGRAM_API_KEY", "")
+    api_key = normalize_api_key(os.environ.get("DEEPGRAM_API_KEY", ""))
     if not api_key:
-        logger.error(f"[{turn_id}] [TTS] Missing DEEPGRAM_API_KEY")
+        logger.warning(f"[{turn_id}] [TTS] Deepgram credentials missing")
         return b""
-    clean_text = text.replace("**", "").replace("*", "").replace("`", "").strip()
+    clean_text = text.replace("**", "").replace("*", "").replace("`", "").strip()[:MAX_VOICE_TRANSCRIPT_CHARS]
     if not clean_text:
         return b""
     t0 = time.time()
@@ -125,47 +166,44 @@ async def text_to_speech_deepgram(text: str, turn_id: str) -> bytes:
                 logger.info(f"[{turn_id}] [TTS] Generated {len(res.content)} bytes MP3 in {t1-t0:.2f}s")
                 return res.content
             else:
-                logger.error(f"[{turn_id}] [TTS] Error status={res.status_code} body={res.text[:100]}")
+                logger.error(f"[{turn_id}] [TTS] HTTP {res.status_code}")
                 return b""
     except Exception as e:
-        logger.warning(f"[{turn_id}] [TTS] Exception/Timeout: {e}")
+        logger.warning(f"[{turn_id}] [TTS] Exception/Timeout: {mask_secrets(e)}")
         return b""
 
 
 # ──────────────────────────────────────────────
 # VOICE WEBSOCKET ENDPOINT
-# Architecture:
-#   Browser (Web Speech API) → transcript text → WS → backend
-#   backend → Groq LLM → Deepgram TTS → base64 audio → WS → browser
 # ──────────────────────────────────────────────
 @router.websocket("/api/voice/grak-speak")
 async def voice_websocket_endpoint(websocket: WebSocket):
+    origin = websocket.headers.get("origin", "")
+    if not _is_ws_origin_allowed(origin):
+        await websocket.close(code=1008)
+        return
+
     await websocket.accept()
 
-    api_key = DEEPGRAM_API_KEY or os.environ.get("DEEPGRAM_API_KEY", "")
+    api_key = normalize_api_key(os.environ.get("DEEPGRAM_API_KEY", ""))
     if not api_key:
-        await websocket.send_text(json.dumps({
-            "type": "error",
-            "message": "Deepgram API key missing on server"
-        }))
+        await websocket.send_text(
+            json.dumps({"type": "error", "message": sanitize_error_for_client("missing", context="voice")})
+        )
         await websocket.close()
         return
 
+    client_host = websocket.client.host if websocket.client else "unknown"
     is_active = True
     active_tts_task = None
     conversation_history = []
-    turn_counter = [0]  # mutable for closure
+    turn_counter = [0]
 
     session_start = time.time()
     logger.info("[Voice Session] New session started.")
 
-    # ── Send ready signal ──────────────────────────────────
-    await websocket.send_text(json.dumps({
-        "type": "ready",
-        "voiceState": "listening"
-    }))
+    await websocket.send_text(json.dumps({"type": "ready", "voiceState": "listening"}))
 
-    # ── Cancel any ongoing AI+TTS task (barge-in) ─────────
     async def cancel_active_response():
         nonlocal active_tts_task
         if active_tts_task and not active_tts_task.done():
@@ -177,115 +215,113 @@ async def voice_websocket_endpoint(websocket: WebSocket):
                 pass
             active_tts_task = None
         try:
-            await websocket.send_text(json.dumps({
-                "type": "interrupted",
-                "voiceState": "listening"
-            }))
+            await websocket.send_text(json.dumps({"type": "interrupted", "voiceState": "listening"}))
         except Exception:
             pass
 
-    # ── Handle one AI turn: LLM + TTS ─────────────────────
     async def handle_ai_turn(user_utterance: str):
         turn_counter[0] += 1
         turn_id = f"T{turn_counter[0]}"
         t_transcript = time.time()
-        logger.info(f"[{turn_id}] ── START TURN ─────────────────────────")
-        logger.info(f"[{turn_id}] t_transcript={t_transcript - session_start:.2f}s  utterance={user_utterance!r}")
 
         try:
-            if not user_utterance.strip():
+            clean_utterance = strip_control_chars(user_utterance, allow_newlines=False).strip()
+            if not clean_utterance:
+                return
+            clean_utterance = clean_utterance[:MAX_VOICE_TRANSCRIPT_CHARS]
+
+            allowed, _ = _voice_turn_limiter.check_and_hit(f"voice:{client_host}", limit=20, window_seconds=60)
+            if not allowed:
+                await websocket.send_text(
+                    json.dumps(
+                        {
+                            "type": "error",
+                            "message": "Too many voice requests. Please pause briefly and try again.",
+                            "voiceState": "listening",
+                        }
+                    )
+                )
                 return
 
-            # Notify browser: thinking state
-            await websocket.send_text(json.dumps({
-                "type": "state",
-                "voiceState": "thinking"
-            }))
+            await websocket.send_text(json.dumps({"type": "state", "voiceState": "thinking"}))
 
-            # Add user message to history
-            conversation_history.append({"role": "user", "content": user_utterance})
-
-            # ── LLM ─────────────────────────────────────────
-            t_llm_start = time.time()
-            logger.info(f"[{turn_id}] t_llm_start={t_llm_start - session_start:.2f}s")
+            conversation_history.append({"role": "user", "content": clean_utterance})
+            if len(conversation_history) > MAX_VOICE_HISTORY_TURNS:
+                del conversation_history[: len(conversation_history) - MAX_VOICE_HISTORY_TURNS]
 
             try:
                 ai_reply, provider = await asyncio.wait_for(
                     generate_voice_response(conversation_history, turn_id),
-                    timeout=8.0
+                    timeout=8.0,
                 )
             except asyncio.TimeoutError:
                 logger.error(f"[{turn_id}] LLM timed out after 8s")
                 ai_reply = "I'm thinking, give me just a moment."
                 provider = "timeout"
 
-            t_llm_done = time.time()
-            logger.info(f"[{turn_id}] t_llm_done={t_llm_done - session_start:.2f}s  LLM_latency={t_llm_done - t_llm_start:.2f}s  provider={provider}")
-
             if not ai_reply:
                 ai_reply = "I'm here — please go ahead."
 
             conversation_history.append({"role": "assistant", "content": ai_reply})
+            if len(conversation_history) > MAX_VOICE_HISTORY_TURNS:
+                del conversation_history[: len(conversation_history) - MAX_VOICE_HISTORY_TURNS]
 
-            # Send text to frontend (shows in chat area)
-            await websocket.send_text(json.dumps({
-                "type": "response",
-                "text": ai_reply,
-                "userText": user_utterance,
-                "voiceState": "speaking"
-            }))
-
-            # ── TTS ─────────────────────────────────────────
-            t_tts_start = time.time()
-            logger.info(f"[{turn_id}] t_tts_start={t_tts_start - session_start:.2f}s")
+            await websocket.send_text(
+                json.dumps(
+                    {
+                        "type": "response",
+                        "text": ai_reply,
+                        "userText": clean_utterance,
+                        "voiceState": "speaking",
+                    }
+                )
+            )
 
             try:
                 audio_bytes = await asyncio.wait_for(
                     text_to_speech_deepgram(ai_reply, turn_id),
-                    timeout=15.0
+                    timeout=15.0,
                 )
             except asyncio.TimeoutError:
                 logger.error(f"[{turn_id}] TTS timed out after 15s")
                 audio_bytes = b""
 
-            t_tts_done = time.time()
-            logger.info(f"[{turn_id}] t_tts_done={t_tts_done - session_start:.2f}s  TTS_latency={t_tts_done - t_tts_start:.2f}s  audio_bytes={len(audio_bytes)}")
-
             if audio_bytes:
                 b64_audio = base64.b64encode(audio_bytes).decode("utf-8")
-                await websocket.send_text(json.dumps({
-                    "type": "audio",
-                    "audio": b64_audio,
-                    "format": "mp3",
-                    "turnId": turn_id
-                }))
-                t_audio_sent = time.time()
-                logger.info(f"[{turn_id}] t_audio_sent={t_audio_sent - session_start:.2f}s")
+                await websocket.send_text(
+                    json.dumps(
+                        {
+                            "type": "audio",
+                            "audio": b64_audio,
+                            "format": "mp3",
+                            "turnId": turn_id,
+                        }
+                    )
+                )
             else:
-                # No audio — still need to return to listening
-                await websocket.send_text(json.dumps({
-                    "type": "playback_done",
-                    "voiceState": "listening"
-                }))
+                await websocket.send_text(json.dumps({"type": "playback_done", "voiceState": "listening"}))
 
             total = time.time() - t_transcript
-            logger.info(f"[{turn_id}] ── TURN COMPLETE  total={total:.2f}s ─────────────────")
+            logger.info(f"[{turn_id}] Turn complete total={total:.2f}s provider={provider}")
 
         except asyncio.CancelledError:
             logger.info(f"[{turn_id}] Turn cancelled (barge-in).")
             raise
         except Exception as e:
-            logger.error(f"[{turn_id}] Error in handle_ai_turn: {e}", exc_info=True)
+            logger.error(f"[{turn_id}] Error in handle_ai_turn: {mask_secrets(e)}", exc_info=True)
             try:
-                await websocket.send_text(json.dumps({
-                    "type": "error",
-                    "message": f"AI error: {str(e)}",
-                    "voiceState": "listening"
-                }))
+                await websocket.send_text(
+                    json.dumps(
+                        {
+                            "type": "error",
+                            "message": sanitize_error_for_client(e, context="voice"),
+                            "voiceState": "listening",
+                        }
+                    )
+                )
             except Exception:
                 pass
 
-    # ── Idle keepalive ping to browser ────────────────────
     async def ping_browser():
         nonlocal is_active
         try:
@@ -300,83 +336,75 @@ async def voice_websocket_endpoint(websocket: WebSocket):
         except asyncio.CancelledError:
             pass
 
-    # ── Main receive loop ─────────────────────────────────
     async def receive_loop():
         nonlocal is_active, active_tts_task
         try:
             while is_active:
                 message = await websocket.receive()
-                if "text" in message and message["text"]:
+                raw_text = message.get("text")
+                if raw_text:
+                    if len(raw_text) > MAX_VOICE_WS_FRAME_CHARS:
+                        await websocket.send_text(
+                            json.dumps(
+                                {
+                                    "type": "error",
+                                    "message": "Voice message is too long.",
+                                    "voiceState": "listening",
+                                }
+                            )
+                        )
+                        continue
+
                     try:
-                        data = json.loads(message["text"])
+                        data = json.loads(raw_text)
+                        if not isinstance(data, dict):
+                            continue
                         msg_type = data.get("type")
 
                         if msg_type == "transcript":
-                            # Browser Web Speech API sent us a final transcript
-                            transcript = data.get("text", "").strip()
-                            is_final = data.get("isFinal", False)
-                            logger.info(f"[Voice Session] Transcript received: isFinal={is_final} text={transcript!r}")
+                            transcript = strip_control_chars(str(data.get("text", "")), allow_newlines=False).strip()
+                            is_final = bool(data.get("isFinal", False))
+                            if len(transcript) > MAX_VOICE_TRANSCRIPT_CHARS:
+                                transcript = transcript[:MAX_VOICE_TRANSCRIPT_CHARS]
 
                             if transcript:
-                                # Barge-in check: if AI is active, cancel it
                                 if active_tts_task and not active_tts_task.done():
                                     await cancel_active_response()
 
-                                # Forward interim transcript for UI display
-                                await websocket.send_text(json.dumps({
-                                    "type": "transcript",
-                                    "text": transcript,
-                                    "isFinal": is_final
-                                }))
+                                await websocket.send_text(
+                                    json.dumps({"type": "transcript", "text": transcript, "isFinal": is_final})
+                                )
 
-                                # Only trigger AI on final transcript
                                 if is_final:
                                     if active_tts_task and not active_tts_task.done():
                                         active_tts_task.cancel()
-                                    active_tts_task = asyncio.create_task(
-                                        handle_ai_turn(transcript)
-                                    )
+                                    active_tts_task = asyncio.create_task(handle_ai_turn(transcript))
 
                         elif msg_type == "barge_in":
                             await cancel_active_response()
 
                         elif msg_type == "playback_finished":
-                            # Browser finished playing audio — go back to listening
-                            logger.info("[Voice Session] Browser: playback finished → listening")
-                            await websocket.send_text(json.dumps({
-                                "type": "state",
-                                "voiceState": "listening"
-                            }))
+                            await websocket.send_text(json.dumps({"type": "state", "voiceState": "listening"}))
 
                         elif msg_type == "pong":
-                            pass  # keepalive response
+                            pass
 
                         elif msg_type == "close":
-                            logger.info("[Voice Session] Client requested close.")
                             is_active = False
                             break
 
                     except json.JSONDecodeError:
                         pass
 
-                elif "bytes" in message and message["bytes"]:
-                    # Binary audio (old PCM path) — ignore, we use text transcripts now
-                    pass
-
         except WebSocketDisconnect:
             logger.info("[Voice Session] WebSocket disconnected by client.")
             is_active = False
         except Exception as e:
-            logger.debug(f"[Voice Session] receive_loop ended: {e}")
+            logger.debug(f"[Voice Session] receive_loop ended: {mask_secrets(e)}")
             is_active = False
 
-    # ── Run both coroutines ───────────────────────────────
     try:
-        await asyncio.gather(
-            receive_loop(),
-            ping_browser(),
-            return_exceptions=True
-        )
+        await asyncio.gather(receive_loop(), ping_browser(), return_exceptions=True)
     finally:
         is_active = False
         if active_tts_task and not active_tts_task.done():
