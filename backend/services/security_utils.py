@@ -78,6 +78,7 @@ _SAFE_CONV_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 _SECRET_PATTERNS: Tuple[Tuple[re.Pattern, str], ...] = (
     (re.compile(r"nvapi-[A-Za-z0-9_-]{6,}"), "nvapi-***"),
     (re.compile(r"AIzaSy[A-Za-z0-9_-]{6,}"), "AIzaSy***"),
+    (re.compile(r"AQ\.[A-Za-z0-9._-]{8,}"), "AQ.***"),
     (re.compile(r"gsk_[A-Za-z0-9_-]{6,}"), "gsk_***"),
     (re.compile(r"sk-or-(?:v1-)?[A-Za-z0-9_-]{6,}"), "sk-or-***"),
     (re.compile(r"sk-[A-Za-z0-9_-]{10,}"), "sk-***"),
@@ -103,6 +104,24 @@ def mask_secrets(text: Any) -> str:
     for pattern, repl in _SECRET_PATTERNS:
         s = pattern.sub(repl, s)
     return s
+
+
+def format_text_llm_fail_log(provider: str, model: str, err: Any) -> str:
+    """Format a standardized, secret-safe `[TEXT_LLM_FAIL]` diagnostic log line."""
+    err_type = type(err).__name__ if isinstance(err, BaseException) else "Error"
+    status = getattr(err, "status_code", None) or getattr(err, "code", None)
+    if status is None:
+        resp = getattr(err, "response", None)
+        status = getattr(resp, "status_code", None)
+    raw_msg = mask_secrets(err)
+    if status is None:
+        m = re.search(r"\b(400|401|403|404|408|410|422|429|500|502|503|504)\b", raw_msg)
+        status = m.group(1) if m else "none"
+    reason = _CONTROL_CHARS_RE.sub("", raw_msg).replace("\r", " ").replace("\n", " ").strip()[:240]
+    return (
+        f"[TEXT_LLM_FAIL] provider={provider} model={model} "
+        f"error_type={err_type} status={status} reason={reason}"
+    )
 
 
 def sanitize_error_for_client(err: Any, context: str = "service") -> str:
@@ -140,6 +159,10 @@ def sanitize_error_for_client(err: Any, context: str = "service") -> str:
             "nvapi-",
             "aizasy",
             "invalid token",
+            "503",
+            "unavailable",
+            "high demand",
+            "overloaded",
         )
     ):
         if context == "image":
@@ -166,7 +189,7 @@ def normalize_api_key(raw: Optional[str]) -> str:
     """
     if not raw or not isinstance(raw, str):
         return ""
-    cleaned = raw.strip().strip('"').strip("'").lstrip("=").strip()
+    cleaned = raw.strip().lstrip("=").strip().strip('"').strip("'").lstrip("=").strip()
     if not cleaned:
         return ""
     if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):

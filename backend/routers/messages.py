@@ -16,6 +16,7 @@ from middleware import enforce_rate_limit, get_client_ip_safe
 from models import AIUsage, Conversation, Message, User
 from services.ai.gateway import AIGateway
 from services.ai.identity import GRAK_IDENTITY_PROMPT
+from services.ai_engine import try_generate_text
 from services.auth import get_current_user
 from services.image_studio import (
     extract_latest_generated_image,
@@ -560,6 +561,22 @@ Explain the topic '{classification.get('prompt', msg_req.content)}' clearly and 
                     yield f"data: {json.dumps(provider_payload)}\n\n"
                     sent_provider_event = True
 
+                if chunk.provider == "none" and chunk.is_done and not full_assistant_response.strip():
+                    fallback_msgs = [m for m in formatted_history if m.get("role") != "system"]
+                    engine_reply = await asyncio.to_thread(
+                        try_generate_text,
+                        fallback_msgs or [{"role": "user", "content": msg_req.content}],
+                    )
+                    if engine_reply:
+                        final_provider = "ai_engine"
+                        final_model = "fallback"
+                        if not sent_provider_event:
+                            yield f"data: {json.dumps({'type': 'provider', 'provider': 'ai_engine', 'fallback': True})}\n\n"
+                            sent_provider_event = True
+                        full_assistant_response += engine_reply
+                        yield f"data: {json.dumps({'type': 'chunk', 'content': engine_reply})}\n\n"
+                        continue
+
                 if chunk.content:
                     if buffering_prefix:
                         prefix_buffer += chunk.content
@@ -592,7 +609,7 @@ Explain the topic '{classification.get('prompt', msg_req.content)}' clearly and 
                     full_assistant_response += clean_rem
                     yield f"data: {json.dumps({'type': 'chunk', 'content': clean_rem})}\n\n"
 
-            if last_chunk is not None and last_chunk.is_done:
+            if last_chunk is not None and last_chunk.is_done and not final_provider:
                 final_model = last_chunk.model
                 final_provider = last_chunk.provider
                 total_tokens = last_chunk.total_tokens

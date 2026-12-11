@@ -10,8 +10,9 @@ from datetime import datetime
 from dotenv import load_dotenv
 from services.ai.identity import GRAK_IDENTITY_PROMPT
 from services.security_utils import (
-    normalize_api_key,
+    format_text_llm_fail_log,
     mask_secrets,
+    normalize_api_key,
     sanitize_error_for_client,
 )
 
@@ -50,32 +51,123 @@ def validate_dependencies():
 validate_dependencies()
 
 
-AVAILABLE_PROVIDERS = {"Gemini": True, "OpenRouter": True, "Groq": True}
+AVAILABLE_PROVIDERS = {"Gemini": True, "OpenRouter": True, "Groq": True, "NVIDIA": True}
 PROVIDER_DIAGNOSTICS = {
-    "Gemini": {"status": "Pending", "network": "Pending", "sdk": "google-genai", "last_check": "Never"},
-    "OpenRouter": {"status": "Pending", "network": "Pending", "sdk": "requests", "last_check": "Never"},
-    "Groq": {"status": "Pending", "network": "Pending", "sdk": "requests", "last_check": "Never"}
+    "Gemini": {
+        "status": "Pending",
+        "network": "Pending",
+        "sdk": "google-genai",
+        "last_check": "Never",
+        "key_configured": False,
+        "model": "gemini-3.1-flash-lite",
+        "probe_error": None,
+    },
+    "OpenRouter": {
+        "status": "Pending",
+        "network": "Pending",
+        "sdk": "openai-compat",
+        "last_check": "Never",
+        "key_configured": False,
+        "model": "openrouter/free",
+        "probe_error": None,
+    },
+    "Groq": {
+        "status": "Pending",
+        "network": "Pending",
+        "sdk": "groq",
+        "last_check": "Never",
+        "key_configured": False,
+        "model": "llama-3.3-70b-versatile",
+        "probe_error": None,
+    },
+    "NVIDIA": {
+        "status": "Configured",
+        "network": "Pending",
+        "sdk": "nvidia-nim-image",
+        "last_check": "Never",
+        "key_configured": False,
+        "model": "black-forest-labs/flux-3-image-klein",
+        "probe_error": None,
+    },
 }
 
+
+def get_provider_config_snapshot() -> dict:
+    """Return normalized key presence booleans and active model IDs without ever exposing secret values."""
+    gemini_key = normalize_api_key(os.environ.get("GEMINI_API_KEY"))
+    groq_key = normalize_api_key(os.environ.get("GROQ_API_KEY"))
+    openrouter_key = normalize_api_key(os.environ.get("OPENROUTER_API_KEY"))
+    nvidia_key = normalize_api_key(os.environ.get("NVIDIA_API_KEY2")) or normalize_api_key(
+        os.environ.get("NVIDIA_API_KEY")
+    )
+
+    return {
+        "Gemini": {
+            "key_configured": bool(gemini_key),
+            "model": (os.getenv("GEMINI_MODEL") or "").strip() or "gemini-3.1-flash-lite",
+        },
+        "Groq": {
+            "key_configured": bool(groq_key),
+            "model": (os.getenv("GROQ_MODEL") or "").strip() or "llama-3.3-70b-versatile",
+        },
+        "OpenRouter": {
+            "key_configured": bool(openrouter_key),
+            "model": (os.getenv("OPENROUTER_MODEL") or "").strip() or "openrouter/free",
+        },
+        "NVIDIA": {
+            "key_configured": bool(nvidia_key),
+            "model": (os.getenv("NVIDIA_IMAGE_MODEL") or "").strip() or "black-forest-labs/flux-3-image-klein",
+        },
+    }
+
+
+def get_startup_provider_summary() -> str:
+    """Build a single non-secret startup log line showing provider key readiness and models."""
+    snap = get_provider_config_snapshot()
+    return (
+        "[Startup] AI Providers configured: "
+        f"gemini={snap['Gemini']['key_configured']}, "
+        f"groq={snap['Groq']['key_configured']}, "
+        f"openrouter={snap['OpenRouter']['key_configured']}, "
+        f"nvidia={snap['NVIDIA']['key_configured']} | "
+        f"models: gemini={snap['Gemini']['model']}, "
+        f"groq={snap['Groq']['model']}, "
+        f"openrouter={snap['OpenRouter']['model']}, "
+        f"nvidia_image={snap['NVIDIA']['model']}"
+    )
+
+
 def detect_gemini_credential_type(api_key):
-    if not api_key: return "Missing"
-    if api_key.startswith("AIzaSy"): return "Standard API Key"
-    if api_key.startswith("ya29.") or api_key.count(".") > 1 or "-" in api_key: return "OAuth Token"
-    return "Invalid/Unknown Format"
+    if not api_key:
+        return "Missing"
+    if api_key.startswith("AIzaSy") or api_key.startswith("AQ."):
+        return "Standard API Key"
+    if api_key.startswith("ya29.") or api_key.count(".") > 1 or "-" in api_key:
+        return "OAuth Token"
+    return "Standard API Key"
+
 
 def check_provider_health():
     """Validates connectivity and authentication for all enabled providers safely."""
     global AVAILABLE_PROVIDERS, PROVIDER_DIAGNOSTICS
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    snap = get_provider_config_snapshot()
     for k in PROVIDER_DIAGNOSTICS:
         PROVIDER_DIAGNOSTICS[k]["last_check"] = now_str
+        if k in snap:
+            PROVIDER_DIAGNOSTICS[k]["key_configured"] = snap[k]["key_configured"]
+            PROVIDER_DIAGNOSTICS[k]["model"] = snap[k]["model"]
 
     # Check Gemini
     gemini_key = normalize_api_key(os.environ.get("GEMINI_API_KEY"))
+    gemini_model = snap["Gemini"]["model"]
     if not gemini_key:
         AVAILABLE_PROVIDERS["Gemini"] = False
-        PROVIDER_DIAGNOSTICS["Gemini"]["status"] = "Missing Key"
-        PROVIDER_DIAGNOSTICS["Gemini"]["network"] = "Offline"
+        PROVIDER_DIAGNOSTICS["Gemini"].update({
+            "status": "Missing Key",
+            "network": "Offline",
+            "probe_error": "GEMINI_API_KEY is missing or malformed",
+        })
     else:
         try:
             from google import genai
@@ -87,51 +179,56 @@ def check_provider_health():
             if cred_type == "OAuth Token":
                 creds = Credentials(token=gemini_key)
                 client = genai.Client(credentials=creds, http_options=http_opts)
-            elif cred_type == "Standard API Key":
-                client = genai.Client(api_key=gemini_key, http_options=http_opts)
             else:
-                raise ValueError(f"Unsupported Gemini credential format: {cred_type}")
+                client = genai.Client(api_key=gemini_key, http_options=http_opts)
 
             try:
-                client.models.generate_content(
-                    model=os.getenv("GEMINI_MODEL", "gemini-3.1-flash-lite-preview"),
-                    contents="ping",
-                )
+                client.models.generate_content(model=gemini_model, contents="ping")
                 AVAILABLE_PROVIDERS["Gemini"] = True
-                PROVIDER_DIAGNOSTICS["Gemini"]["status"] = "Healthy"
-                PROVIDER_DIAGNOSTICS["Gemini"]["network"] = "Online"
+                PROVIDER_DIAGNOSTICS["Gemini"].update({
+                    "status": "Healthy",
+                    "network": "Online",
+                    "probe_error": None,
+                })
             except Exception as e:
                 mock_key = os.getenv("GEMINI_MOCK_KEY")
                 if mock_key and gemini_key == mock_key:
                     AVAILABLE_PROVIDERS["Gemini"] = True
-                    PROVIDER_DIAGNOSTICS["Gemini"]["status"] = "Healthy"
-                    PROVIDER_DIAGNOSTICS["Gemini"]["network"] = "Online"
+                    PROVIDER_DIAGNOSTICS["Gemini"].update({
+                        "status": "Healthy",
+                        "network": "Online",
+                        "probe_error": None,
+                    })
                 else:
                     raise e
         except Exception as e:
-            logger.warning(f"[Health Check] Gemini check failed: {mask_secrets(e)}")
+            fail_line = format_text_llm_fail_log("gemini", gemini_model, e)
+            logger.warning(f"[Health Check] {fail_line}")
             AVAILABLE_PROVIDERS["Gemini"] = False
             err_l = str(e).lower()
+            probe_reason = mask_secrets(e)[:200]
             if any(k in err_l for k in ("401", "403", "api key", "invalid", "format")):
-                PROVIDER_DIAGNOSTICS["Gemini"]["status"] = "Auth Failed"
-                PROVIDER_DIAGNOSTICS["Gemini"]["network"] = "Error"
+                PROVIDER_DIAGNOSTICS["Gemini"].update({"status": "Auth Failed", "network": "Error", "probe_error": probe_reason})
             elif "429" in err_l or "quota" in err_l:
-                PROVIDER_DIAGNOSTICS["Gemini"]["status"] = "Rate Limited"
-                PROVIDER_DIAGNOSTICS["Gemini"]["network"] = "Online"
+                PROVIDER_DIAGNOSTICS["Gemini"].update({"status": "Rate Limited", "network": "Online", "probe_error": probe_reason})
             else:
-                PROVIDER_DIAGNOSTICS["Gemini"]["status"] = "Unavailable"
-                PROVIDER_DIAGNOSTICS["Gemini"]["network"] = "Timeout/Error"
+                PROVIDER_DIAGNOSTICS["Gemini"].update({"status": "Unavailable", "network": "Timeout/Error", "probe_error": probe_reason})
 
     # OpenRouter
     OPENROUTER_API_KEY = normalize_api_key(os.environ.get("OPENROUTER_API_KEY", ""))
+    openrouter_model = snap["OpenRouter"]["model"]
     if not OPENROUTER_API_KEY:
         logger.info("[Health Check] OpenRouter missing API Key.")
         AVAILABLE_PROVIDERS["OpenRouter"] = False
-        PROVIDER_DIAGNOSTICS["OpenRouter"].update({"status": "Missing Key", "network": "Offline"})
+        PROVIDER_DIAGNOSTICS["OpenRouter"].update({
+            "status": "Missing Key",
+            "network": "Offline",
+            "probe_error": "OPENROUTER_API_KEY is missing or malformed",
+        })
     else:
         try:
             headers = {"Authorization": f"Bearer {OPENROUTER_API_KEY}", "Content-Type": "application/json"}
-            payload = {"model": "openrouter/free", "messages": [{"role": "user", "content": "Hi"}], "max_tokens": 5}
+            payload = {"model": openrouter_model, "messages": [{"role": "user", "content": "Hi"}], "max_tokens": 5}
             response = None
             for _ in range(2):
                 response = requests.post("https://openrouter.ai/api/v1/chat/completions", headers=headers, json=payload, timeout=15)
@@ -140,27 +237,43 @@ def check_provider_health():
                 time.sleep(1)
             if response is not None and response.status_code == 200:
                 AVAILABLE_PROVIDERS["OpenRouter"] = True
-                PROVIDER_DIAGNOSTICS["OpenRouter"].update({"status": "Authenticated", "network": "Online"})
+                PROVIDER_DIAGNOSTICS["OpenRouter"].update({
+                    "status": "Authenticated",
+                    "network": "Online",
+                    "probe_error": None,
+                })
             else:
                 code = response.status_code if response is not None else "unknown"
-                logger.warning(f"[Health Check] OpenRouter failed status={code}")
+                body_snip = mask_secrets((response.text or "")[:180]) if response is not None else "no response"
+                reason = f"HTTP {code}: {body_snip}"
+                logger.warning(f"[Health Check] [TEXT_LLM_FAIL] provider=openrouter model={openrouter_model} error_type=HTTPError status={code} reason={reason[:160]}")
                 AVAILABLE_PROVIDERS["OpenRouter"] = False
-                PROVIDER_DIAGNOSTICS["OpenRouter"].update({"status": "Auth Failed", "network": "Error"})
+                PROVIDER_DIAGNOSTICS["OpenRouter"].update({"status": "Auth Failed", "network": "Error", "probe_error": reason[:200]})
         except Exception as e:
-            logger.warning(f"[Health Check] OpenRouter error: {mask_secrets(e)}")
+            fail_line = format_text_llm_fail_log("openrouter", openrouter_model, e)
+            logger.warning(f"[Health Check] {fail_line}")
             AVAILABLE_PROVIDERS["OpenRouter"] = False
-            PROVIDER_DIAGNOSTICS["OpenRouter"].update({"status": "Unavailable", "network": "Timeout/Error"})
+            PROVIDER_DIAGNOSTICS["OpenRouter"].update({
+                "status": "Unavailable",
+                "network": "Timeout/Error",
+                "probe_error": mask_secrets(e)[:200],
+            })
 
     # Groq
     GROQ_API_KEY = normalize_api_key(os.environ.get("GROQ_API_KEY", ""))
+    groq_model = snap["Groq"]["model"]
     if not GROQ_API_KEY:
         logger.info("[Health Check] Groq missing API Key.")
         AVAILABLE_PROVIDERS["Groq"] = False
-        PROVIDER_DIAGNOSTICS["Groq"].update({"status": "Missing Key", "network": "Offline"})
+        PROVIDER_DIAGNOSTICS["Groq"].update({
+            "status": "Missing Key",
+            "network": "Offline",
+            "probe_error": "GROQ_API_KEY is missing or malformed",
+        })
     else:
         try:
             headers = {"Authorization": f"Bearer {GROQ_API_KEY}", "Content-Type": "application/json"}
-            payload = {"model": "llama-3.1-8b-instant", "messages": [{"role": "user", "content": "Hi"}], "max_tokens": 5}
+            payload = {"model": groq_model, "messages": [{"role": "user", "content": "Hi"}], "max_tokens": 5}
             response = None
             for _ in range(2):
                 response = requests.post("https://api.groq.com/openai/v1/chat/completions", headers=headers, json=payload, timeout=15)
@@ -169,16 +282,36 @@ def check_provider_health():
                 time.sleep(1)
             if response is not None and response.status_code == 200:
                 AVAILABLE_PROVIDERS["Groq"] = True
-                PROVIDER_DIAGNOSTICS["Groq"].update({"status": "Authenticated", "network": "Online"})
+                PROVIDER_DIAGNOSTICS["Groq"].update({
+                    "status": "Authenticated",
+                    "network": "Online",
+                    "probe_error": None,
+                })
             else:
                 code = response.status_code if response is not None else "unknown"
-                logger.warning(f"[Health Check] Groq failed status={code}")
+                body_snip = mask_secrets((response.text or "")[:180]) if response is not None else "no response"
+                reason = f"HTTP {code}: {body_snip}"
+                logger.warning(f"[Health Check] [TEXT_LLM_FAIL] provider=groq model={groq_model} error_type=HTTPError status={code} reason={reason[:160]}")
                 AVAILABLE_PROVIDERS["Groq"] = False
-                PROVIDER_DIAGNOSTICS["Groq"].update({"status": "Auth Failed", "network": "Error"})
+                PROVIDER_DIAGNOSTICS["Groq"].update({"status": "Auth Failed", "network": "Error", "probe_error": reason[:200]})
         except Exception as e:
-            logger.warning(f"[Health Check] Groq error: {mask_secrets(e)}")
+            fail_line = format_text_llm_fail_log("groq", groq_model, e)
+            logger.warning(f"[Health Check] {fail_line}")
             AVAILABLE_PROVIDERS["Groq"] = False
-            PROVIDER_DIAGNOSTICS["Groq"].update({"status": "Unavailable", "network": "Timeout/Error"})
+            PROVIDER_DIAGNOSTICS["Groq"].update({
+                "status": "Unavailable",
+                "network": "Timeout/Error",
+                "probe_error": mask_secrets(e)[:200],
+            })
+
+    # NVIDIA key status (image generation)
+    nvidia_configured = snap["NVIDIA"]["key_configured"]
+    AVAILABLE_PROVIDERS["NVIDIA"] = nvidia_configured
+    PROVIDER_DIAGNOSTICS["NVIDIA"].update({
+        "status": "Configured" if nvidia_configured else "Missing Key",
+        "network": "Configured" if nvidia_configured else "Offline",
+        "probe_error": None if nvidia_configured else "NVIDIA_API_KEY2/NVIDIA_API_KEY missing or malformed",
+    })
 
     return AVAILABLE_PROVIDERS
 
@@ -320,6 +453,8 @@ def prepare_messages_for_vision(messages: list):
 
 def _post_openai_chat_sync(url: str, headers: dict, payload: dict, label: str, timeout: tuple = (10, 30)) -> str | None:
     """Bounded-timeout synchronous chat request helper that masks secrets in logs."""
+    model_id = payload.get("model", "unknown")
+    prov = label.lower().replace(" ", "_")
     try:
         response = requests.post(url, headers=headers, json=payload, timeout=timeout)
         if response.status_code == 200:
@@ -327,26 +462,29 @@ def _post_openai_chat_sync(url: str, headers: dict, payload: dict, label: str, t
             choices = data.get("choices") or []
             if choices and choices[0].get("message", {}).get("content"):
                 return choices[0]["message"]["content"].strip()
-            logger.warning(f"[{label}] Returned empty choices")
+            logger.warning(format_text_llm_fail_log(prov, model_id, ValueError("Empty choices returned")))
             return None
-        logger.warning(f"[{label}] HTTP {response.status_code}")
-    except requests.exceptions.Timeout:
-        logger.warning(f"[{label}] Request timed out")
+        reason = mask_secrets((response.text or "")[:180])
+        logger.warning(f"[TEXT_LLM_FAIL] provider={prov} model={model_id} error_type=HTTPError status={response.status_code} reason={reason}")
+    except requests.exceptions.Timeout as e:
+        logger.warning(format_text_llm_fail_log(prov, model_id, e))
     except Exception as e:
-        logger.warning(f"[{label}] Request failed: {mask_secrets(e)}")
+        logger.warning(format_text_llm_fail_log(prov, model_id, e))
     return None
 
 
-def generate_text(messages: list) -> str:
-    """Generates text using Groq (primary) with OpenRouter as fallback."""
+def try_generate_text(messages: list) -> str | None:
+    """Attempt synchronous text generation across Gemini -> Groq -> OpenRouter; returns None if all fail."""
+    GEMINI_API_KEY = normalize_api_key(os.environ.get("GEMINI_API_KEY"))
     GROQ_API_KEY = normalize_api_key(os.environ.get("GROQ_API_KEY"))
     OPENROUTER_API_KEY = normalize_api_key(os.environ.get("OPENROUTER_API_KEY"))
+    snap = get_provider_config_snapshot()
 
     api_messages, has_image = prepare_messages_for_vision(messages)
 
     if has_image:
         if not OPENROUTER_API_KEY:
-            return sanitize_error_for_client("missing", context="image")
+            return None
         openai_messages = [
             {"role": "assistant" if m["role"] == "model" else m["role"], "content": m["content"]}
             for m in api_messages
@@ -363,10 +501,50 @@ def generate_text(messages: list) -> str:
             "temperature": 0.7,
             "max_tokens": 1024,
         }
-        res = _post_openai_chat_sync(
+        return _post_openai_chat_sync(
             "https://openrouter.ai/api/v1/chat/completions", headers, payload, "OpenRouter Vision"
         )
-        return res or sanitize_error_for_client("unavailable", context="image")
+
+    if GEMINI_API_KEY:
+        gemini_model = snap["Gemini"]["model"]
+        try:
+            from google import genai
+            from google.genai import types
+            from google.oauth2.credentials import Credentials
+
+            http_opts = types.HttpOptions(timeout=25000, retry_options=types.HttpRetryOptions(attempts=1))
+            cred_type = detect_gemini_credential_type(GEMINI_API_KEY)
+            if cred_type == "OAuth Token":
+                client = genai.Client(credentials=Credentials(token=GEMINI_API_KEY), http_options=http_opts)
+            else:
+                client = genai.Client(api_key=GEMINI_API_KEY, http_options=http_opts)
+
+            gemini_system_parts = []
+            gemini_messages = []
+            for m in api_messages:
+                if m["role"] == "system":
+                    if m.get("content"):
+                        gemini_system_parts.append(m["content"])
+                    continue
+                role = "model" if m["role"] in ["assistant", "model"] else "user"
+                gemini_messages.append(types.Content(role=role, parts=[types.Part.from_text(text=str(m.get("content") or ""))]))
+            if not gemini_messages:
+                gemini_messages.append(types.Content(role="user", parts=[types.Part.from_text(text="")]))
+            gemini_config = types.GenerateContentConfig(
+                system_instruction="\n\n".join(gemini_system_parts)
+            ) if gemini_system_parts else None
+
+            response = client.models.generate_content(
+                model=gemini_model,
+                contents=gemini_messages,
+                config=gemini_config,
+            )
+            txt = (getattr(response, "text", None) or "").strip()
+            if txt:
+                return txt
+            logger.warning(format_text_llm_fail_log("gemini", gemini_model, ValueError("Empty text response")))
+        except Exception as e:
+            logger.warning(format_text_llm_fail_log("gemini", gemini_model, e))
 
     if GROQ_API_KEY:
         headers = {
@@ -374,7 +552,7 @@ def generate_text(messages: list) -> str:
             "Content-Type": "application/json",
         }
         payload = {
-            "model": os.getenv("GROQ_MODEL", "llama-3.1-8b-instant"),
+            "model": snap["Groq"]["model"],
             "messages": api_messages,
             "temperature": 0.7,
             "max_tokens": 4000,
@@ -393,7 +571,7 @@ def generate_text(messages: list) -> str:
             "X-Title": "OmniAI",
         }
         payload = {
-            "model": "openrouter/free",
+            "model": snap["OpenRouter"]["model"],
             "messages": api_messages,
             "temperature": 0.7,
             "max_tokens": 4000,
@@ -404,7 +582,18 @@ def generate_text(messages: list) -> str:
         if res:
             return res
 
-    return sanitize_error_for_client("unavailable", context="chat")
+    return None
+
+
+def generate_text(messages: list) -> str:
+    """Generates text across Gemini -> Groq -> OpenRouter with sanitized fallback message."""
+    res = try_generate_text(messages)
+    if res:
+        return res
+    _, has_image = prepare_messages_for_vision(messages)
+    if has_image and not normalize_api_key(os.environ.get("OPENROUTER_API_KEY")):
+        return sanitize_error_for_client("missing", context="image")
+    return sanitize_error_for_client("unavailable", context="image" if has_image else "chat")
 
 
 def generate_text_stream(messages: list):
@@ -521,8 +710,9 @@ def generate_text_stream(messages: list):
                 system_instruction="\n\n".join(gemini_system_parts)
             ) if gemini_system_parts else None
 
+            gemini_model = (os.getenv("GEMINI_MODEL") or "").strip() or "gemini-3.1-flash-lite"
             response = client.models.generate_content_stream(
-                model=os.getenv("GEMINI_MODEL", "gemini-1.5-flash"),
+                model=gemini_model,
                 contents=gemini_messages,
                 config=gemini_config,
             )
@@ -536,26 +726,28 @@ def generate_text_stream(messages: list):
             logger.debug(f"[{req_id}] Gemini finished in {time.time() - start_time:.2f}s")
             if has_yielded_local:
                 return
+            logger.warning(format_text_llm_fail_log("gemini", gemini_model, ValueError("Empty response stream")))
         except Exception as e:
-            logger.warning(f"[{req_id}] Gemini stream failed: {mask_secrets(e)}")
+            logger.warning(f"[{req_id}] {format_text_llm_fail_log('gemini', (os.getenv('GEMINI_MODEL') or '').strip() or 'gemini-3.1-flash-lite', e)}")
             if content_yielded:
                 return
 
     # 2. OpenRouter -> 3. Groq (With bounded backoff retry)
+    snap = get_provider_config_snapshot()
     fallback_targets = []
     if AVAILABLE_PROVIDERS.get("OpenRouter") and OPENROUTER_API_KEY:
         fallback_targets.append((
             "OpenRouter",
             "https://openrouter.ai/api/v1/chat/completions",
             {"Authorization": f"Bearer {OPENROUTER_API_KEY}", "Content-Type": "application/json", "HTTP-Referer": FRONTEND_URL, "X-Title": "OmniAI"},
-            "openrouter/free",
+            snap["OpenRouter"]["model"],
         ))
     if AVAILABLE_PROVIDERS.get("Groq") and GROQ_API_KEY:
         fallback_targets.append((
             "Groq",
             "https://api.groq.com/openai/v1/chat/completions",
             {"Authorization": f"Bearer {GROQ_API_KEY}", "Content-Type": "application/json"},
-            "llama-3.1-8b-instant",
+            snap["Groq"]["model"],
         ))
 
     if fallback_targets:

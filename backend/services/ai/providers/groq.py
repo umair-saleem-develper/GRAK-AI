@@ -50,8 +50,12 @@ class GroqProvider(BaseAIProvider):
         completion_tokens = (getattr(usage, "completion_tokens", 0) or 0) if usage else 0
         total_tokens = (getattr(usage, "total_tokens", 0) or 0) if usage else 0
 
+        content = (getattr(choices[0].message, "content", None) or "").strip()
+        if not content:
+            raise ValueError("Groq returned empty response content")
+
         return AIResponse(
-            content=(getattr(choices[0].message, "content", None) or "").strip(),
+            content=content,
             prompt_tokens=prompt_tokens,
             completion_tokens=completion_tokens,
             total_tokens=total_tokens,
@@ -78,10 +82,13 @@ class GroqProvider(BaseAIProvider):
         completion_tokens = 0
         total_tokens = 0
 
+        has_text = False
         async for chunk in iter_async_with_timeout(stream, _DEFAULT_GROQ_TIMEOUT):
             choices = getattr(chunk, "choices", None) or []
             delta = getattr(choices[0], "delta", None) if choices else None
             content = (getattr(delta, "content", None) or "") if delta else ""
+            if content:
+                has_text = True
 
             usage = getattr(chunk, "usage", None)
             if usage:
@@ -98,6 +105,9 @@ class GroqProvider(BaseAIProvider):
                 model=model,
                 provider=self.provider_name,
             )
+
+        if not has_text:
+            raise ValueError("Groq returned empty response stream")
 
         yield AIStreamChunk(content="", is_done=True, model=model, provider=self.provider_name)
 

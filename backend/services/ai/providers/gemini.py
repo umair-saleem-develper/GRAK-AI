@@ -20,7 +20,7 @@ class GeminiProvider(BaseAIProvider):
             from google import genai
             from google.genai import types
 
-            timeout_ms = max(5000, int(_DEFAULT_GEMINI_TIMEOUT * 1000))
+            timeout_ms = max(10000, int(_DEFAULT_GEMINI_TIMEOUT * 1000))
             http_opts = types.HttpOptions(
                 timeout=timeout_ms,
                 retry_options=types.HttpRetryOptions(attempts=1),
@@ -132,6 +132,7 @@ class GeminiProvider(BaseAIProvider):
             timeout=_DEFAULT_GEMINI_TIMEOUT,
         )
 
+        has_text = False
         async for chunk in iter_async_with_timeout(response_stream, _DEFAULT_GEMINI_TIMEOUT):
             usage = getattr(chunk, "usage_metadata", None)
             prompt_tokens = getattr(usage, "prompt_token_count", 0) or 0 if usage else 0
@@ -144,6 +145,8 @@ class GeminiProvider(BaseAIProvider):
             except Exception:
                 chunk_text = ""
 
+            if chunk_text:
+                has_text = True
             yield AIStreamChunk(
                 content=chunk_text,
                 is_done=False,
@@ -153,6 +156,9 @@ class GeminiProvider(BaseAIProvider):
                 model=model,
                 provider=self.provider_name,
             )
+
+        if not has_text:
+            raise ValueError("Gemini returned empty response stream")
 
         yield AIStreamChunk(content="", is_done=True, model=model, provider=self.provider_name)
 

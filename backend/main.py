@@ -22,6 +22,8 @@ from services.ai_engine import (
     PROVIDER_DIAGNOSTICS,
     check_provider_health,
     generate_text,
+    get_provider_config_snapshot,
+    get_startup_provider_summary,
     hybrid_web_research,
 )
 from services.auth import get_current_user
@@ -30,7 +32,10 @@ from services.firebase_service import init_firebase
 from services.huggingface import generate_image as hf_generate_image
 from services.security_utils import mask_secrets, sanitize_error_for_client
 
+if not logging.getLogger().handlers:
+    logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
+logger.info(get_startup_provider_summary())
 
 # Init Firebase safely (never crashes startup if credentials missing)
 init_firebase()
@@ -158,17 +163,27 @@ class ResearchRequest(BaseModel):
     query: str = Field(..., min_length=1, max_length=2000)
 
 
-@app.get("/api/diagnostics")
-def get_diagnostics(request: Request, current_user=Depends(get_current_user)):
-    enforce_rate_limit("diag_read", current_user.id, 15, 60)
-    return {
-        k: {
+def _build_diagnostics_payload() -> dict:
+    """Return per-provider key presence, active models, and sanitized probe errors."""
+    snap = get_provider_config_snapshot()
+    result = {}
+    for k, v in PROVIDER_DIAGNOSTICS.items():
+        cfg = snap.get(k, {})
+        result[k] = {
             "status": v.get("status", "Unknown"),
             "network": v.get("network", "Unknown"),
             "last_check": v.get("last_check", "Never"),
+            "key_configured": cfg.get("key_configured", v.get("key_configured", False)),
+            "model": cfg.get("model", v.get("model", "unknown")),
+            "probe_error": v.get("probe_error"),
         }
-        for k, v in PROVIDER_DIAGNOSTICS.items()
-    }
+    return result
+
+
+@app.get("/api/diagnostics")
+def get_diagnostics(request: Request, current_user=Depends(get_current_user)):
+    enforce_rate_limit("diag_read", current_user.id, 15, 60)
+    return _build_diagnostics_payload()
 
 
 @app.post("/api/diagnostics/refresh")
@@ -176,14 +191,7 @@ def refresh_diagnostics(request: Request, current_user=Depends(get_current_user)
     enforce_rate_limit("diag_refresh", current_user.id, 5, 60)
     enforce_rate_limit("diag_refresh_ip", get_client_ip_safe(request), 10, 60)
     check_provider_health()
-    return {
-        k: {
-            "status": v.get("status", "Unknown"),
-            "network": v.get("network", "Unknown"),
-            "last_check": v.get("last_check", "Never"),
-        }
-        for k, v in PROVIDER_DIAGNOSTICS.items()
-    }
+    return _build_diagnostics_payload()
 
 
 @app.get("/health")
